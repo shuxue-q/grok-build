@@ -4042,7 +4042,7 @@ impl ModelEntry {
         first_own_credential(self.api_key.as_deref(), self.env_key.as_ref())
     }
     /// Check credential availability without minting a token or contacting a provider.
-    pub(crate) fn has_picker_credential(&self, global_endpoints: Option<&EndpointsConfig>) -> bool {
+    pub(crate) fn has_picker_credential(&self, global_config: Option<&Config>) -> bool {
         if self.own_credential().is_some() || self.mtls_cert_dir.is_some() {
             return true;
         }
@@ -4054,7 +4054,8 @@ impl ModelEntry {
         {
             return false;
         }
-        global_endpoints.is_some_and(|endpoints| {
+        global_config.is_some_and(|config| {
+            let endpoints = &config.endpoints;
             // Only count a shared credential on a first-party route or its configured replacement.
             let url = self
                 .api_base_url
@@ -4064,10 +4065,10 @@ impl ModelEntry {
             url.is_empty()
                 || crate::util::is_xai_api_bearer_url(url)
                 || url == endpoints.xai_api_base_url.trim_end_matches('/')
-                || endpoints
-                    .cli_chat_proxy_base_url
-                    .as_deref()
-                    .is_some_and(|base| url == base.trim_end_matches('/'))
+                || url == endpoints.resolve_inference_base_url().trim_end_matches('/')
+                // The externally managed catalog already restricts rows to the inference hosts
+                // advertised by this deployment's models endpoint.
+                || (endpoints.has_custom_endpoint() && config.grok_com_config.auth_provider_command.is_some())
         })
     }
     /// The provider governing this model's bearer: `None` when a static `api_key`/`env_key` resolves.

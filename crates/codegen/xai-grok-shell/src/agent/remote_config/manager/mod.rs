@@ -433,7 +433,7 @@ impl ModelsManager {
         available_models(
             &self.inner.catalog.read().models,
             session,
-            global.then_some(&cfg.endpoints),
+            global.then_some(&cfg),
         )
     }
 

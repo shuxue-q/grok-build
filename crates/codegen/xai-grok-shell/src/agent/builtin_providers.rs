@@ -639,14 +639,14 @@ mod tests {
         let _env = unset_credential_env();
         let cfg = Config::default();
         let catalog = resolve_model_catalog(&cfg, None);
-        let picker = |session, endpoints| {
-            super::super::remote_config::available_models(&catalog, session, endpoints)
+        let picker = |session, config| {
+            super::super::remote_config::available_models(&catalog, session, config)
                 .into_keys()
                 .map(|id| id.0.to_string())
                 .collect::<Vec<_>>()
         };
         assert!(picker(false, None).is_empty());
-        let signed_in = picker(true, Some(&cfg.endpoints));
+        let signed_in = picker(true, Some(&cfg));
         assert!(!signed_in.is_empty());
         assert!(!signed_in.iter().any(|id| id == "step-5"));
         let _step = EnvGuard::set("STEPFUN_API_KEY", "test-step-key");

@@ -235,12 +235,12 @@ pub(crate) fn resolve_default_model(
 pub(crate) fn available_models(
     catalog: &IndexMap<String, ModelEntry>,
     is_session_auth: bool,
-    global_endpoints: Option<&config::EndpointsConfig>,
+    global_config: Option<&config::Config>,
 ) -> IndexMap<acp::ModelId, acp::ModelInfo> {
     let visible: IndexMap<String, ModelEntry> = catalog
         .iter()
         .filter(|(_, e)| {
-            e.info.is_picker_eligible(is_session_auth) && e.has_picker_credential(global_endpoints)
+            e.info.is_picker_eligible(is_session_auth) && e.has_picker_credential(global_config)
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();

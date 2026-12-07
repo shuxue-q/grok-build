@@ -1353,6 +1353,7 @@ async fn model_state_prefers_session_reasoning_effort_over_global() {
     use xai_grok_sampling_types::{REASONING_EFFORT_META_KEY, ReasoningEffort};
     let agent = build_minimal_agent_for_tests();
     let mut entry = ModelEntry::fallback("effort-model", &EndpointsConfig::default());
+    entry.api_key = Some("test-effort-model".into());
     entry.info.supports_reasoning_effort = true;
     agent
         .models_manager
@@ -1817,6 +1818,7 @@ async fn session_config_options_resolves_routing_slug_to_catalog_model() {
     use xai_grok_sampling_types::ReasoningEffort;
     let agent = build_minimal_agent_for_tests();
     let mut entry = ModelEntry::fallback("catalog-key-model", &EndpointsConfig::default());
+    entry.api_key = Some("test-routing-model".into());
     entry.info.model = "routing-slug".to_string();
     entry.info.supports_reasoning_effort = true;
     entry.info.reasoning_effort = Some(ReasoningEffort::High);
