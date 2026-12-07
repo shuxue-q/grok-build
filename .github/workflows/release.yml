@@ -20,9 +20,13 @@ on:
         required: false
         default: ''
         type: string
+      publish:
+        description: 'Publish a GitHub Release after all platforms succeed'
+        default: true
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref_name }}-${{ inputs.version || 'tag' }}-${{ inputs.only_platform || 'all' }}
@@ -46,6 +50,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_ONLY_PLATFORM: ${{ inputs.only_platform }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
@@ -83,7 +88,7 @@ jobs:
           platforms = [
               {
                   "platform": "macos-aarch64",
-                  "runs_on": "macos-15",
+                  "runs_on": "macos-26",
                   "target": "aarch64-apple-darwin",
                   "os": "unix",
                   "protoc_zip": "protoc-29.3-osx-aarch_64.zip",
@@ -131,7 +136,7 @@ jobs:
               should_publish = "false"
           else:
               matrix = platforms
-              should_publish = "true"
+              should_publish = "true" if os.environ["EVENT_NAME"] == "push" else os.environ["INPUT_PUBLISH"]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write("matrix=" + json.dumps(matrix) + "\n")
               handle.write(f"should_publish={should_publish}\n")
@@ -139,7 +144,9 @@ jobs:
 
   build:
     needs: prepare
-    runs-on: ${{ matrix.runs_on }}
+    name: Build ${{ matrix.platform }}
+    # A failed-job rerun can use the other standard Apple Silicon image if the first pool was full.
+    runs-on: ${{ matrix.platform == 'macos-aarch64' && github.run_attempt != '1' && 'macos-15' || matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
@@ -148,11 +155,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Restore packaged binary
+        id: package-cache
+        uses: actions/cache@v4
+        with:
+          path: dist
+          key: release-package-v1-${{ github.sha }}-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}
+
       - name: Install Linux build packages
-        if: runner.os == 'Linux'
+        if: steps.package-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config perl
 
       - name: Install protoc 29.3
+        if: steps.package-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           PROTOC_ZIP: ${{ matrix.protoc_zip }}
@@ -184,6 +199,7 @@ jobs:
           protoc --version
 
       - name: Read rust-toolchain.toml
+        if: steps.package-cache.outputs.cache-hit != 'true'
         id: rust-meta
         shell: bash
         run: |
@@ -193,6 +209,7 @@ jobs:
           echo "toolchain=${channel}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
+        if: steps.package-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.rust-meta.outputs.toolchain }}
@@ -200,16 +217,19 @@ jobs:
           targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, ${{ matrix.target }}
 
       - name: Show rustc
+        if: steps.package-cache.outputs.cache-hit != 'true'
         shell: bash
         run: rustc -Vv
 
       - name: Cache Cargo
+        if: steps.package-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.platform }}
-          cache-on-failure: true
+          # The old Windows key contains an immutable snapshot of an incomplete build.
+          key: release-${{ matrix.platform }}${{ runner.os == 'Windows' && '-complete' || '' }}
 
       - name: Build release binary
+        if: steps.package-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           GROK_VERSION: ${{ needs.prepare.outputs.version }}
@@ -240,6 +260,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Package artifacts
+        if: steps.package-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -268,16 +289,27 @@ jobs:
           ls -l dist
 
       - name: Upload artifacts
+        id: upload
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+          compression-level: 0
+
+      - name: Link downloadable build
+        shell: bash
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          PLATFORM: ${{ matrix.platform }}
+        run: echo "[Download ${PLATFORM}](${ARTIFACT_URL})" >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     needs: [prepare, build]
     if: success() && needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -286,6 +318,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: release-assets
+          pattern: dist-*
           merge-multiple: true
 
       - name: Stage installers and SHA256SUMS
