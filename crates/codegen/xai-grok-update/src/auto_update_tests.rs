@@ -934,7 +934,7 @@ fn test_reinstall_hint_gh_release_mentions_gh_command() {
         "should suggest gh release download: {hint}"
     );
     assert!(
-        hint.contains("xai-org-shared/grok-build"),
+        hint.contains("shuxue-q/grok-build"),
         "should name the repo: {hint}"
     );
 }
@@ -2445,4 +2445,173 @@ fn npm_entry_is_recognized_by_the_binary_location() {
     let resolved = dunce::canonicalize(&path_entry).unwrap();
     assert!(super::is_under_node_modules(&resolved));
     assert!(!super::is_under_node_modules(&root.join("home/bin/grok")));
+}
+
+/// One temp `GROK_HOME` for the process. The dirs OnceLock sticks to the first caller, so later
+/// serial tests reuse this directory and wipe the install state between cases.
+#[cfg(unix)]
+fn isolated_grok_home() -> &'static std::path::Path {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let dir = HOME.get_or_init(|| {
+        let dir = tempfile::TempDir::new().expect("temp GROK_HOME");
+        // SAFETY: these tests are `#[serial]` and this OnceLock runs once.
+        unsafe { std::env::set_var("GROK_HOME", dir.path()) };
+        let resolved = grok_home();
+        assert!(
+            resolved.starts_with(dir.path()),
+            "GROK_HOME resolved outside the temp dir ({}); refusing to touch the developer home",
+            resolved.display()
+        );
+        dir
+    });
+    let path = dir.path();
+    let _ = std::fs::remove_dir_all(path.join("bin"));
+    let _ = std::fs::remove_dir_all(path.join("downloads"));
+    let _ = std::fs::remove_file(path.join("config.toml"));
+    path
+}
+
+#[cfg(unix)]
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+#[cfg(unix)]
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(data);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn shell_scripts_run() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe");
+    std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::process::Command::new(&path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn stable_test_config() -> UpdateConfig {
+    UpdateConfig {
+        proxy_base_url: String::new(),
+        auth_scope: String::new(),
+        deployment_key: None,
+        alpha_test_key: None,
+        channel: "stable".to_string(),
+        npm_registry: None,
+    }
+}
+
+#[cfg(unix)]
+async fn mount_gz_release(gz_name: &str, gz: Vec<u8>, sums: &str) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/SHA256SUMS"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(sums))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{gz_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(gz))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn install_internal_from_bases_accepts_matching_sha256sums() {
+    if !shell_scripts_run() {
+        eprintln!("skipping: shell scripts cannot execute in this sandbox");
+        return;
+    }
+    let home = isolated_grok_home();
+    let (os, arch) = detect_platform().unwrap();
+    let platform = format!("{os}-{arch}");
+    let version = "1.2.3";
+    let gz_name = format!("grok-{version}-{platform}.gz");
+    let payload = b"#!/bin/sh\nexit 0\n";
+    let gz = gzip_bytes(payload);
+    let hex = sha256_hex(&gz);
+    let sums = format!("{hex}  {gz_name}\n{hex}  unrelated.bin\n");
+    let server = mount_gz_release(&gz_name, gz, &sums).await;
+    let base = server.uri();
+
+    let installed = install_internal_from_bases(Some(version), &stable_test_config(), &[&base])
+        .await
+        .unwrap_or_else(|err| panic!("valid checksum must install: {err:#}"));
+    assert_eq!(installed, version);
+
+    let binary = home
+        .join("downloads")
+        .join(format!("grok-{version}-{platform}"));
+    assert_eq!(std::fs::read(&binary).unwrap(), payload);
+    let link = home.join("bin").join("grok");
+    assert!(link.is_symlink(), "managed grok symlink must exist");
+    let target = std::fs::read_link(&link).unwrap();
+    assert!(
+        target.ends_with(format!("grok-{version}-{platform}")),
+        "symlink target: {}",
+        target.display()
+    );
+    assert!(home.join("bin").join("agent").is_symlink());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn install_internal_from_bases_rejects_tampered_sha256sums() {
+    let home = isolated_grok_home();
+    let (os, arch) = detect_platform().unwrap();
+    let platform = format!("{os}-{arch}");
+    let version = "1.2.4";
+    let gz_name = format!("grok-{version}-{platform}.gz");
+    let gz = gzip_bytes(b"#!/bin/sh\nexit 0\n");
+    let sums = format!("{}  {gz_name}\n", "ab".repeat(32));
+    let server = mount_gz_release(&gz_name, gz, &sums).await;
+    let base = server.uri();
+
+    let err = install_internal_from_bases(Some(version), &stable_test_config(), &[&base])
+        .await
+        .expect_err("tampered checksum must fail before activation");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("checksum"), "{msg}");
+
+    assert!(
+        !home.join("bin").join("grok").exists(),
+        "checksum failure must not activate bin/grok"
+    );
+    let downloads = home.join("downloads");
+    let leftovers: Vec<_> = std::fs::read_dir(&downloads)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "checksum failure must remove the download and temps: {leftovers:?}"
+    );
 }

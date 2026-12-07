@@ -1537,6 +1537,8 @@ impl Config {
             if let Some(ref id) = model.model_provider
                 && !config.model_providers.contains_key(id)
                 && !declared_model_provider_names.contains(id.as_str())
+                // Built-in DeepSeek / GLM / Kimi / Qwen ids resolve without a user table.
+                && !crate::agent::builtin_providers::is_builtin_provider(id)
             {
                 config.config_warnings.push(
                     super::config_model_override_parse::ConfigWarning::model(
@@ -2819,6 +2821,45 @@ fn drop_model_tables_under_external_auth(config: &mut Config) {
         );
         });
 }
+/// A built-in provider that already names a key or auth helper must not also get
+/// `fail_closed`. That ref would make `has_own_credentials` true while the env var
+/// is unset, and a fresh `grok login` would be skipped. A model that declares its
+/// own credential still fails closed, and user-defined providers keep today's behavior.
+fn builtin_provider_supplies_credentials(
+    provider_id: &str,
+    model_override: &ConfigModelOverride,
+    provider: Option<&ModelProviderConfig>,
+) -> bool {
+    if !crate::agent::builtin_providers::is_builtin_provider(provider_id) {
+        return false;
+    }
+    let model_declares_own = model_override
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+        || model_override
+            .env_key
+            .as_ref()
+            .and_then(EnvKeys::primary)
+            .is_some()
+        || model_override.auth_provider.is_some();
+    if model_declares_own {
+        return false;
+    }
+    provider.is_some_and(|provider| {
+        provider
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+            || provider
+                .env_key
+                .as_ref()
+                .and_then(EnvKeys::primary)
+                .is_some()
+            || provider.auth.is_some()
+            || provider.auth_provider.is_some()
+    })
+}
 /// Assemble the final model map. Priority (highest wins):
 /// config.toml `[model.*]` > prefetched (remote) > hardcoded defaults.
 pub(crate) fn resolve_model_list(
@@ -2826,6 +2867,11 @@ pub(crate) fn resolve_model_list(
     prefetched: Option<IndexMap<String, ModelEntry>>,
 ) -> IndexMap<String, ModelEntry> {
     let mut resolved: IndexMap<String, ModelEntry> = IndexMap::new();
+    // Enterprise `models_base_url` / `ModelsEndpoint` catalogs stay isolated.
+    // `ModelsEndpoint` already requires a custom endpoint; both checks are explicit.
+    let allow_builtin_presets = !cfg.endpoints.has_custom_endpoint()
+        && crate::agent::remote_config::CatalogSource::for_config(cfg)
+            == crate::agent::remote_config::CatalogSource::Standard;
     if cfg.endpoints.has_custom_endpoint() {
         tracing::info!(
             models_base_url = ?cfg.endpoints.models_base_url,
@@ -2837,6 +2883,10 @@ pub(crate) fn resolve_model_list(
         tracing::debug!(count = defaults.len(), "loaded default models");
         resolved.extend(defaults);
     }
+    // Presets stay out of the prefetched donor map. A fetched Grok catalog replaces
+    // the bundled list exactly, and an empty prefetch stays empty. `resolve_model_catalog`
+    // appends the same presets after a real prefetch so `/model` still lists them.
+    let had_prefetch = prefetched.is_some();
     if let Some(mut prefetched) = prefetched {
         tracing::debug!(count = prefetched.len(), "loaded prefetched models");
         let default_cw = DEFAULT_CONTEXT_WINDOW;
@@ -2870,13 +2920,25 @@ pub(crate) fn resolve_model_list(
         }
         resolved = prefetched;
     }
+    if !had_prefetch && allow_builtin_presets {
+        for (key, entry) in
+            crate::agent::builtin_providers::builtin_preset_models(&cfg.model_providers)
+        {
+            resolved.entry(key).or_insert(entry);
+        }
+    }
     let mut explicit_api_backend_keys = std::collections::HashSet::new();
     let mut explicit_supports_effort_false_keys = std::collections::HashSet::new();
     let mut explicit_menu_keys = std::collections::HashSet::new();
     for (key, model_override) in &cfg.config_models {
         let had_base = resolved.contains_key(key);
-        let base = resolved.shift_remove(key);
-        if !had_base {
+        let mut base = resolved.shift_remove(key);
+        // `[model.<preset>]` with no `model_provider` inherits the preset wire id,
+        // base URL, and backend even when a prefetch replaced the no-prefetch insert above.
+        if base.is_none() && allow_builtin_presets && model_override.model_provider.is_none() {
+            base = crate::agent::builtin_providers::builtin_preset_model(key, &cfg.model_providers);
+        }
+        if base.is_none() {
             tracing::debug!(model_key = %key, "config model adding new entry (not in defaults/prefetched)");
             if model_override.context_window.is_none() && model_override.context_windows.is_none() {
                 tracing::debug!(
@@ -2887,12 +2949,21 @@ pub(crate) fn resolve_model_list(
                 );
             }
         }
-        let with_provider = model_override.model_provider.as_deref().map(|pid| {
-            match cfg.model_providers.get(pid) {
+        let resolved_provider = model_override.model_provider.as_deref().map(|pid| {
+            (
+                pid,
+                crate::agent::builtin_providers::resolve_provider_config(
+                    pid,
+                    cfg.model_providers.get(pid),
+                ),
+            )
+        });
+        let with_provider = resolved_provider
+            .as_ref()
+            .map(|(pid, provider)| match provider {
                 Some(provider) => model_override.with_provider_defaults(provider, pid),
                 None => model_override.with_missing_provider(),
-            }
-        });
+            });
         let effective = with_provider.as_ref().unwrap_or(model_override);
         if effective.api_backend.is_some() {
             explicit_api_backend_keys.insert(key.as_str());
@@ -2911,9 +2982,10 @@ pub(crate) fn resolve_model_list(
                 .api_base_url
                 .as_deref()
                 .is_some_and(|url| !crate::util::is_xai_api_bearer_url(url));
-        if let Some(pid) = model_override.model_provider.as_deref()
+        if let Some((pid, provider)) = resolved_provider.as_ref()
             && entry.auth_provider.is_none()
             && session_bearer_unsafe
+            && !builtin_provider_supplies_credentials(pid, model_override, provider.as_ref())
         {
             entry.auth_provider = Some(xai_grok_login::AuthProviderRef::fail_closed(format!(
                 "model_provider:{pid} (fail-closed)"
@@ -3049,7 +3121,10 @@ fn has_explicit_context_window(info: &ModelInfo, default_cw: u64) -> bool {
 }
 /// Layer 6 of [`resolve_model_list`]: fold the global `[models].extra_headers` into every model as a base. The presence check is case-insensitive because the sampler lowers these into an `http::HeaderMap`.
 /// A global `X-Foo` must not shadow a per-model `x-foo`. A per-model `[model.<id>].extra_headers` (applied earlier) therefore wins per key.
-fn apply_global_extra_headers(resolved: &mut IndexMap<String, ModelEntry>, models: &ModelsConfig) {
+pub(in crate::agent) fn apply_global_extra_headers(
+    resolved: &mut IndexMap<String, ModelEntry>,
+    models: &ModelsConfig,
+) {
     if models.extra_headers.is_empty() {
         return;
     }
@@ -3074,7 +3149,7 @@ fn apply_global_extra_headers(resolved: &mut IndexMap<String, ModelEntry>, model
 /// Layer 7 of [`resolve_model_list`]: fill scalar `[models]` defaults into any model that left the field unset.
 /// Per-model (Layer 3) and remote-prefetched (Layer 2) values already populated theirs, so they win via `get_or_insert`.
 /// The global default is a fallback, not a clamp.
-fn apply_global_scalar_defaults(
+pub(in crate::agent) fn apply_global_scalar_defaults(
     resolved: &mut IndexMap<String, ModelEntry>,
     models: &ModelsConfig,
 ) {
@@ -3887,7 +3962,7 @@ impl ModelInfo {
     }
     /// Derive the legacy effort gate/default from `reasoning_efforts`. The shell's internal reads (support gate, wire default, session modes) then treat a menu-only model as supported.
     /// The single derive site; `to_acp_model_info` then just reads these fields. Idempotent (the remote path already sets them); the empty-list path leaves both legacy fields untouched.
-    fn derive_reasoning_effort_fields(&mut self) {
+    pub(in crate::agent) fn derive_reasoning_effort_fields(&mut self) {
         if self.reasoning_efforts.is_empty() {
             return;
         }
@@ -4298,6 +4373,15 @@ pub(crate) fn resolve_credentials(
     session_key: Option<&str>,
 ) -> ResolvedCredentials {
     let info = model.info();
+    // `may_receive_session` accepts every URL, and `XAI_API_KEY` is the next fallback.
+    // A DeepSeek / GLM / Kimi / Qwen preset whose own key is unset must not send either
+    // credential. Official Grok hosts are not in that list, so `grok-4.6` still uses both.
+    let base_is_third_party =
+        crate::agent::builtin_providers::is_builtin_third_party_base_url(&info.base_url);
+    let key_url_is_third_party =
+        model.api_base_url.as_deref().is_some_and(|url| {
+            crate::agent::builtin_providers::is_builtin_third_party_base_url(url)
+        }) || (model.api_base_url.is_none() && base_is_third_party);
     let (api_key, base_url, auth_type) = if let Some(key) = model.own_credential() {
         (
             Some(key),
@@ -4311,7 +4395,8 @@ pub(crate) fn resolve_credentials(
             info.base_url.clone(),
             xai_chat_state::AuthType::ApiKey,
         )
-    } else if let Some(key) = session_key
+    } else if !base_is_third_party
+        && let Some(key) = session_key
         && xai_grok_login::backend::AuthBackend::may_receive_session(
             &xai_grok_login::backend::ActiveAuthBackend::default(),
             &info.base_url,
@@ -4322,14 +4407,19 @@ pub(crate) fn resolve_credentials(
             info.base_url.clone(),
             xai_chat_state::AuthType::SessionToken,
         )
-    } else if let Ok(key) = crate::agent::auth_method::read_xai_api_key_env() {
+    } else if !key_url_is_third_party
+        && let Ok(key) = crate::agent::auth_method::read_xai_api_key_env()
+    {
         let url = model
             .api_base_url
             .clone()
             .unwrap_or_else(|| info.base_url.clone());
         (Some(key), url, xai_chat_state::AuthType::ApiKey)
     } else {
-        if let Some(ref env_keys) = model.env_key
+        // Preset env keys are optional. An unset variable is a fresh install, not a
+        // misconfigured model, so it must not warn on every catalog credential probe.
+        if !base_is_third_party
+            && let Some(ref env_keys) = model.env_key
             && !env_keys.is_empty()
         {
             tracing::warn!(

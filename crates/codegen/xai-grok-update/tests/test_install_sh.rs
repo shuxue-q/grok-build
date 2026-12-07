@@ -41,6 +41,25 @@ fn desktop_install_sh_path() -> Option<PathBuf> {
     workspace_file("frontend/apps/grok-desktop/scripts/install.sh")
 }
 
+/// Pager installers, plus the desktop installer when this checkout has `frontend/`.
+/// The public tree omits the desktop app, so a missing desktop script is skipped.
+fn proxy_install_scripts() -> Option<Vec<(&'static str, PathBuf)>> {
+    let Some(pager_install) = script_path("install.sh") else {
+        eprintln!("skipping: install.sh not found relative to crate; run under cargo");
+        return None;
+    };
+    let mut scripts = vec![("install.sh", pager_install)];
+    if let Some(enterprise) = script_path("install-enterprise.sh") {
+        scripts.push(("install-enterprise.sh", enterprise));
+    }
+    if let Some(desktop) = desktop_install_sh_path() {
+        scripts.push(("desktop install.sh", desktop));
+    } else {
+        eprintln!("skipping desktop install.sh: frontend app is not in this checkout");
+    }
+    Some(scripts)
+}
+
 fn host_platform() -> String {
     let os = if cfg!(target_os = "macos") {
         "macos"
@@ -463,20 +482,9 @@ fn assert_no_credentialed_proxy_request(label: &str, proxy_url: &str, urls: &str
 
 #[test]
 fn install_scripts_refuse_bad_proxy_url_for_deployment_key() {
-    let Some(pager_install) = script_path("install.sh") else {
-        eprintln!("skipping: install.sh not found relative to crate; run under cargo");
+    let Some(scripts) = proxy_install_scripts() else {
         return;
     };
-    let desktop = desktop_install_sh_path()
-        .expect("desktop install.sh must resolve when pager install.sh is present");
-
-    let mut scripts: Vec<(&str, PathBuf)> = vec![
-        ("install.sh", pager_install),
-        ("desktop install.sh", desktop),
-    ];
-    if let Some(enterprise) = script_path("install-enterprise.sh") {
-        scripts.insert(1, ("install-enterprise.sh", enterprise));
-    }
 
     for (label, script_file) in &scripts {
         for proxy_url in BAD_PROXY_URLS {
@@ -545,20 +553,9 @@ fn install_sh_rejects_hostile_grok_channel() {
 
 #[test]
 fn install_scripts_allow_custom_https_proxy_url() {
-    let Some(pager_install) = script_path("install.sh") else {
-        eprintln!("skipping: install.sh not found relative to crate; run under cargo");
+    let Some(scripts) = proxy_install_scripts() else {
         return;
     };
-    let desktop = desktop_install_sh_path()
-        .expect("desktop install.sh must resolve when pager install.sh is present");
-
-    let mut scripts: Vec<(&str, PathBuf)> = vec![
-        ("install.sh", pager_install),
-        ("desktop install.sh", desktop),
-    ];
-    if let Some(enterprise) = script_path("install-enterprise.sh") {
-        scripts.insert(1, ("install-enterprise.sh", enterprise));
-    }
     for (label, script_file) in &scripts {
         for proxy_url in GOOD_PROXY_URLS {
             let (ok, urls, _managed) = run_with_proxy_url(script_file, proxy_url);

@@ -33,6 +33,8 @@ const PROMPT_UPDATE_NOW: &str = "Update now? [Y/n/d]";
 const MSG_AUTO_UPDATE_BACKGROUND: &str = "Auto-update running in background.";
 const MSG_RUN_UPDATE_MANUAL: &str = "Run `grok update` to get the latest version.";
 
+const RAW_BASE: &str = "https://raw.githubusercontent.com/shuxue-q/grok-build/main";
+
 /// Manual-install one-liner for this platform's bootstrap installer. On Unix the variable must prefix `bash` (which runs
 /// install.sh), not `curl`. In `VAR=x curl … | bash` the assignment applies to `curl` only and install.sh would fall back
 /// to stable.
@@ -47,29 +49,32 @@ fn manual_install_cmd(channel: &str) -> String {
     if channel == "enterprise" {
         // Enterprise has its own bootstrap script; it needs no channel env.
         return if cfg!(windows) {
-            "irm https://x.ai/cli/enterprise-install.ps1 | iex".to_string()
+            format!("irm {RAW_BASE}/enterprise-install.ps1 | iex")
         } else {
-            "curl -fsSL https://x.ai/cli/enterprise-install.sh | bash".to_string()
+            format!("curl -fsSL {RAW_BASE}/enterprise-install.sh | bash")
         };
     }
     if is_stable_channel(channel) || !safe {
         return if cfg!(windows) {
-            "irm https://x.ai/cli/install.ps1 | iex".to_string()
+            format!("irm {RAW_BASE}/install.ps1 | iex")
         } else {
-            "curl -fsSL https://x.ai/cli/install.sh | bash".to_string()
+            format!("curl -fsSL {RAW_BASE}/install.sh | bash")
         };
     }
     if cfg!(windows) {
-        format!("$env:GROK_CHANNEL='{channel}'; irm https://x.ai/cli/install.ps1 | iex")
+        format!("$env:GROK_CHANNEL='{channel}'; irm {RAW_BASE}/install.ps1 | iex")
     } else {
-        format!("curl -fsSL https://x.ai/cli/install.sh | GROK_CHANNEL='{channel}' bash")
+        format!("curl -fsSL {RAW_BASE}/install.sh | GROK_CHANNEL='{channel}' bash")
     }
 }
 
 fn reinstall_hint(installer: &str, channel: &str) -> String {
     match installer {
         "npm" => "Please reinstall via npm:\n  npm i -g @xai-official/grok".to_string(),
-        "gh-release" => "Please reinstall via GitHub Releases:\n  gh release download --repo xai-org-shared/grok-build --pattern 'grok-*' --output grok && chmod +x grok".to_string(),
+        "gh-release" => format!(
+            "Please reinstall via GitHub Releases:\n  gh release download --repo {} --pattern 'grok-*' --output grok && chmod +x grok",
+            crate::version::GH_RELEASE_REPO
+        ),
         WINGET => format!("Update with WinGet:\n  {UPGRADE_COMMAND}"),
         _ => format!("Please reinstall via:\n  {}", manual_install_cmd(channel)),
     }
@@ -1371,8 +1376,24 @@ async fn download_and_decode(
     codec: Codec,
     with_progress: bool,
 ) -> Result<()> {
+    download_and_decode_verified(url, dest, codec, with_progress, None).await
+}
+
+async fn download_and_decode_verified(
+    url: &str,
+    dest: &std::path::Path,
+    codec: Codec,
+    with_progress: bool,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
     let comp_tmp = tmp_download_path(dest);
     if let Err(e) = download_plain(url, &comp_tmp, with_progress).await {
+        let _ = tokio::fs::remove_file(&comp_tmp).await;
+        return Err(e);
+    }
+    if let Some(expected) = expected_sha256
+        && let Err(e) = ensure_sha256_file(&comp_tmp, expected, asset_name_from_url(url)).await
+    {
         let _ = tokio::fs::remove_file(&comp_tmp).await;
         return Err(e);
     }
@@ -1414,6 +1435,277 @@ async fn download_and_decode(
     }
 }
 
+/// SHA256 mismatch or a served manifest that does not list the asset. Distinct from a 404 so the
+/// caller does not try the next filename after a bad checksum.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct ChecksumRejected {
+    message: String,
+}
+
+fn asset_name_from_url(url: &str) -> &str {
+    url.rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(url)
+}
+
+fn parse_sha256sums(body: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hex_digest) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        if hex_digest.len() == 64 && hex_digest.chars().all(|c| c.is_ascii_hexdigit()) {
+            let name = name.strip_prefix('*').unwrap_or(name);
+            map.insert(name.to_string(), hex_digest.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
+/// `Some` only when `SHA256SUMS` is HTTP 200 and contains at least one checksum line.
+/// A 200 body that is not a manifest (artifact servers answer every path with the binary) is treated as absent.
+async fn fetch_sha256sums(base: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    let url = format!("{base}/SHA256SUMS");
+    let client = download_client().ok()?;
+    let resp = client.get(&url).send().await.ok()?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let map = parse_sha256sums(&body);
+    if map.is_empty() { None } else { Some(map) }
+}
+
+async fn ensure_sha256_file(
+    path: &std::path::Path,
+    expected_hex: &str,
+    filename: &str,
+) -> Result<()> {
+    let path = path.to_path_buf();
+    let actual = tokio::task::spawn_blocking(move || windows_payload::sha256_hex_of_file(&path))
+        .await
+        .map_err(|err| anyhow::anyhow!("hash task panicked: {err}"))?
+        .with_context(|| format!("hash {filename}"))?;
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(ChecksumRejected {
+            message: format!(
+                "checksum error: SHA256 mismatch for {filename}: expected {expected_hex}, got {actual}"
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ArtifactKind {
+    Zstd,
+    Gzip,
+    TarGz,
+    Zip,
+    Plain,
+}
+
+struct ArtifactAttempt {
+    filename: String,
+    kind: ArtifactKind,
+}
+
+fn artifact_attempts(name: &str) -> Vec<ArtifactAttempt> {
+    vec![
+        ArtifactAttempt {
+            filename: format!("{name}.zst"),
+            kind: ArtifactKind::Zstd,
+        },
+        ArtifactAttempt {
+            filename: format!("{name}.gz"),
+            kind: ArtifactKind::Gzip,
+        },
+        ArtifactAttempt {
+            filename: format!("{name}.tar.gz"),
+            kind: ArtifactKind::TarGz,
+        },
+        ArtifactAttempt {
+            filename: format!("{name}.zip"),
+            kind: ArtifactKind::Zip,
+        },
+        ArtifactAttempt {
+            filename: name.to_string(),
+            kind: ArtifactKind::Plain,
+        },
+    ]
+}
+
+fn is_payload_binary(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name != "grok" && name != "grok.exe" {
+        return false;
+    }
+    path.components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn extract_archive_binary(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    kind: ArtifactKind,
+) -> Result<()> {
+    match kind {
+        ArtifactKind::TarGz => extract_tar_gz_binary(src, dest),
+        ArtifactKind::Zip => extract_zip_binary(src, dest),
+        ArtifactKind::Zstd | ArtifactKind::Gzip | ArtifactKind::Plain => {
+            anyhow::bail!("not an archive")
+        }
+    }
+}
+
+fn extract_tar_gz_binary(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    use std::io::Read as _;
+    let file =
+        std::fs::File::open(src).with_context(|| format!("open tar.gz {}", src.display()))?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    for entry in archive.entries().context("read tar.gz")? {
+        let mut entry = entry.context("read tar entry")?;
+        let path = entry.path().context("tar entry path")?;
+        if !is_payload_binary(path.as_ref()) {
+            continue;
+        }
+        let mut out =
+            std::fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
+        let mut capped = entry.take(MAX_DECODED_BYTES + 1);
+        let written = std::io::copy(&mut capped, &mut out).context("extract tar.gz")?;
+        if written > MAX_DECODED_BYTES {
+            anyhow::bail!("decoded artifact exceeds the {MAX_DECODED_BYTES}-byte cap");
+        }
+        return Ok(());
+    }
+    anyhow::bail!("tar.gz did not contain grok")
+}
+
+fn extract_zip_binary(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(src).with_context(|| format!("open zip {}", src.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("read zip")?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).context("read zip entry")?;
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
+        if !is_payload_binary(&path) {
+            continue;
+        }
+        let mut out =
+            std::fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
+        let mut capped = (&mut entry).take(MAX_DECODED_BYTES + 1);
+        let written = std::io::copy(&mut capped, &mut out).context("extract zip")?;
+        if written > MAX_DECODED_BYTES {
+            anyhow::bail!("decoded artifact exceeds the {MAX_DECODED_BYTES}-byte cap");
+        }
+        return Ok(());
+    }
+    anyhow::bail!("zip did not contain grok")
+}
+
+async fn download_plain_verified(
+    url: &str,
+    dest: &std::path::Path,
+    with_progress: bool,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    if let Err(e) = download_plain(url, dest, with_progress).await {
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(e);
+    }
+    if let Some(expected) = expected_sha256
+        && let Err(e) = ensure_sha256_file(dest, expected, asset_name_from_url(url)).await
+    {
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
+async fn download_archive_verified(
+    url: &str,
+    dest: &std::path::Path,
+    kind: ArtifactKind,
+    with_progress: bool,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    let archive_tmp = tmp_download_path(dest);
+    if let Err(e) = download_plain(url, &archive_tmp, with_progress).await {
+        let _ = tokio::fs::remove_file(&archive_tmp).await;
+        return Err(e);
+    }
+    if let Some(expected) = expected_sha256
+        && let Err(e) = ensure_sha256_file(&archive_tmp, expected, asset_name_from_url(url)).await
+    {
+        let _ = tokio::fs::remove_file(&archive_tmp).await;
+        return Err(e);
+    }
+    let bin_tmp = tmp_download_path(dest);
+    let archive_in = archive_tmp.clone();
+    let bin_out = bin_tmp.clone();
+    let extracted =
+        tokio::task::spawn_blocking(move || extract_archive_binary(&archive_in, &bin_out, kind))
+            .await;
+    let _ = tokio::fs::remove_file(&archive_tmp).await;
+    match extracted {
+        Ok(Ok(())) => publish_downloaded_artifact(&bin_tmp, dest).await,
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
+            Err(e)
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&bin_tmp).await;
+            Err(anyhow::anyhow!("archive extract panicked: {e}"))
+        }
+    }
+}
+
+async fn fetch_artifact_attempt(
+    base: &str,
+    attempt: &ArtifactAttempt,
+    dest: &std::path::Path,
+    with_progress: bool,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    let url = format!("{base}/{}", attempt.filename);
+    match attempt.kind {
+        ArtifactKind::Zstd => {
+            download_and_decode_verified(&url, dest, Codec::Zstd, with_progress, expected_sha256)
+                .await
+        }
+        ArtifactKind::Gzip => {
+            download_and_decode_verified(&url, dest, Codec::Gzip, with_progress, expected_sha256)
+                .await
+        }
+        ArtifactKind::TarGz | ArtifactKind::Zip => {
+            download_archive_verified(&url, dest, attempt.kind, with_progress, expected_sha256)
+                .await
+        }
+        ArtifactKind::Plain => {
+            download_plain_verified(&url, dest, with_progress, expected_sha256).await
+        }
+    }
+}
+
 /// Object-name candidates in fetch order; on Windows the `.exe` name comes first.
 fn cli_object_candidates(object_name: &str, windows: bool) -> Vec<String> {
     if windows {
@@ -1423,7 +1715,9 @@ fn cli_object_candidates(object_name: &str, windows: bool) -> Vec<String> {
     }
 }
 
-/// Download a CLI object from GCS, preferring a `.zst`/`.gz` sidecar over the plain object.
+/// Download a CLI object, preferring compressed sidecars over the plain object.
+/// When `{base}/SHA256SUMS` is a real manifest, only listed filenames are fetched and their
+/// compressed (or plain) bytes are checked before decode or activation.
 async fn download_cli_artifact_from_gcs(
     gcs_base_url: &str,
     object_name: &str,
@@ -1432,29 +1726,105 @@ async fn download_cli_artifact_from_gcs(
 ) -> Result<()> {
     let base = gcs_base_url.trim_end_matches('/');
     let names = cli_object_candidates(object_name, cfg!(windows));
+    if let Some(sums) = fetch_sha256sums(base).await {
+        return download_listed_artifact(base, object_name, &names, dest, with_progress, &sums)
+            .await;
+    }
 
     let mut last_err = None;
     for name in &names {
-        for (suffix, codec) in [("zst", Codec::Zstd), ("gz", Codec::Gzip)] {
-            let url = format!("{base}/{name}.{suffix}");
-            match download_and_decode(&url, dest, codec, with_progress).await {
+        for attempt in artifact_attempts(name) {
+            match fetch_artifact_attempt(base, &attempt, dest, with_progress, None).await {
                 Ok(()) => return Ok(()),
-                Err(e) => tracing::debug!("compressed {name}.{suffix} unusable, trying next: {e}"),
+                Err(e) => {
+                    tracing::debug!("{} unusable, trying next: {e}", attempt.filename);
+                    last_err = Some(e);
+                }
             }
-        }
-        match download_plain(&format!("{base}/{name}"), dest, with_progress).await {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no artifact at {base}/{object_name}")))
 }
 
+async fn download_listed_artifact(
+    base: &str,
+    object_name: &str,
+    names: &[String],
+    dest: &std::path::Path,
+    with_progress: bool,
+    sums: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    let mut listed = Vec::new();
+    for name in names {
+        for attempt in artifact_attempts(name) {
+            if sums.contains_key(&attempt.filename) {
+                listed.push(attempt);
+            }
+        }
+    }
+    if listed.is_empty() {
+        return Err(ChecksumRejected {
+            message: format!(
+                "checksum error: SHA256SUMS does not list a downloadable artifact for {object_name}"
+            ),
+        }
+        .into());
+    }
+
+    let mut last_err = None;
+    for attempt in &listed {
+        let Some(expected) = sums.get(&attempt.filename) else {
+            continue;
+        };
+        match fetch_artifact_attempt(base, attempt, dest, with_progress, Some(expected)).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.downcast_ref::<ChecksumRejected>().is_some() => return Err(e),
+            Err(e) => {
+                tracing::debug!("listed {} unusable, trying next: {e}", attempt.filename);
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("checksum error: failed to download a listed artifact for {object_name}")
+    }))
+}
+
+fn github_release_base(version: &str) -> String {
+    format!(
+        "https://github.com/{}/releases/download/v{version}",
+        crate::version::release_repo()
+    )
+}
+
+fn stable_update_config() -> UpdateConfig {
+    UpdateConfig {
+        proxy_base_url: String::new(),
+        auth_scope: String::new(),
+        deployment_key: None,
+        alpha_test_key: None,
+        channel: "stable".to_string(),
+        npm_registry: None,
+    }
+}
+
 /// Returns the version that was actually activated.
+/// Loopback `GROK_CLI_BASE_URL` keeps the channel-pointer installer. Otherwise the binary comes from
+/// GitHub Releases for [`crate::version::release_repo`].
 async fn install_internal(target: Option<&str>, update_config: &UpdateConfig) -> Result<String> {
-    let bases = crate::version::cli_base_urls();
-    let base_refs: Vec<&str> = bases.iter().map(String::as_str).collect();
-    install_internal_from_bases(target, update_config, &base_refs).await
+    if let Some(base) = crate::version::loopback_base_override() {
+        return install_internal_from_bases(target, update_config, &[&base]).await;
+    }
+    let version = match target {
+        Some(v) => {
+            semver::Version::parse(v)
+                .map_err(|_| anyhow::anyhow!("invalid version format: '{v}'"))?;
+            v.to_string()
+        }
+        None => crate::version::fetch_github_latest_version(&update_config.channel).await?,
+    };
+    let release_base = github_release_base(&version);
+    install_internal_from_bases(Some(&version), update_config, &[&release_base]).await
 }
 
 /// Download-phase side effects (download dir creation, binary fetch) are idempotent, so retrying with a different base
@@ -1686,9 +2056,13 @@ async fn download_verified_from_base(
         return Err(fail.into());
     }
 
-    // Best-effort and base-dependent, so it belongs to this phase; a miss never fails the install.
+    // Grove/MinGit sidecars live on the loopback (GCS) base. GitHub release installs skip them.
     #[cfg(windows)]
-    let payload = windows_payload::download(gcs_base_url, &version, &platform, &download_dir).await;
+    let payload = if crate::version::loopback_base_override().is_some() {
+        windows_payload::download(gcs_base_url, &version, &platform, &download_dir).await
+    } else {
+        windows_payload::Payload::default()
+    };
     #[cfg(not(windows))]
     let payload = windows_payload::Payload::default();
 
@@ -2274,130 +2648,26 @@ async fn agent_exe_differs(
     }
 }
 
-/// Download a single asset from a GitHub release via `gh release download`.
-async fn gh_release_download(tag: &str, pattern: &str, dest: &std::path::Path) -> Result<()> {
-    let pb = ProgressBar::new_spinner();
-    pb.set_style(
-        ProgressStyle::default_spinner()
-            .template("  {spinner:.cyan} Downloading from GitHub Releases...")
-            .unwrap(),
-    );
-    pb.enable_steady_tick(Duration::from_millis(100));
-
-    let mut cmd = tokio::process::Command::new("gh");
-    cmd.args([
-        "release",
-        "download",
-        tag,
-        "--repo",
-        crate::version::GH_RELEASE_REPO,
-        "--pattern",
-        pattern,
-        "--output",
-        &dest.to_string_lossy(),
-        "--clobber",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-    xai_grok_tools::util::detach_command(&mut cmd);
-    cmd.envs(xai_grok_tools::util::pager_env());
-    let output = cmd.output().await?;
-
-    pb.finish_and_clear();
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "gh release download failed for {} tag {} from {}: {}",
-            pattern,
-            tag,
-            crate::version::GH_RELEASE_REPO,
-            stderr.trim()
-        );
-    }
-    Ok(())
-}
-
-/// Download and install grok from GitHub Releases (xai-org-shared/grok-build). Uses `gh release download` to fetch the
-/// binary matching the current platform. This works anywhere the `gh` CLI is authenticated, without needing npm or
-/// internal network access.
+/// Download and install grok from GitHub Releases ([`crate::version::GH_RELEASE_REPO`]).
+/// A loopback `GROK_CLI_BASE_URL` uses that base instead, so tests never touch github.com.
+/// The managed `grok`/`agent` links go through [`activate_verified_download`]; the installer
+/// marker stays `gh-release`.
 async fn install_gh_release(target: Option<&str>) -> Result<()> {
-    let (os, arch) = detect_platform()?;
-    let platform = format!("{}-{}", os, arch);
-
-    let version = match target {
-        Some(v) => v.to_string(),
-        None => crate::version::fetch_gh_release_version("stable").await?,
-    };
-
-    let grok_home = grok_home();
-    let download_dir = grok_home.join("downloads");
-    let bin_dir = grok_home.join("bin");
-    tokio::fs::create_dir_all(&download_dir).await?;
-    tokio::fs::create_dir_all(&bin_dir).await?;
-
-    let binary_name = format!("grok-{}-{}", version, platform);
-    let binary_path = download_dir.join(&binary_name);
-    let tag = format!("v{}", version);
-
-    eprintln!(
-        "  Downloading grok v{} ({}) from GitHub Releases...",
-        version, platform
-    );
-
-    gh_release_download(&tag, &binary_name, &binary_path).await?;
-
-    // chmod +x
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755)).await?;
+    let cfg = stable_update_config();
+    if let Some(base) = crate::version::loopback_base_override() {
+        install_internal_from_bases(target, &cfg, &[&base]).await?;
+    } else {
+        let version = match target {
+            Some(v) => v.to_string(),
+            None => crate::version::fetch_github_latest_version("stable").await?,
+        };
+        let release_base = github_release_base(&version);
+        install_internal_from_bases(Some(&version), &cfg, &[&release_base]).await?;
     }
-
-    // Atomic swap of ~/.grok/bin/{grok,agent} -> downloaded binary.
-    swap_managed_bin_links(&binary_path, &bin_dir).await?;
-
-    // Update grok-latest -> versioned binary so any existing symlinks that route
-    // through it (e.g. /usr/local/bin/grok -> ~/.grok/downloads/grok-latest)
-    // resolve to the newly installed version.
-    #[cfg(unix)]
-    {
-        let latest_path = download_dir.join("grok-latest");
-        let rel_target = relative_symlink_target(&binary_path, &latest_path);
-        if let Err(e) = atomic_symlink_swap(&rel_target, &latest_path).await {
-            tracing::warn!("Failed to update grok-latest symlink: {e}");
-        }
-    }
-
-    // Also update /usr/local/bin/{grok,agent} if either points directly into
-    // ~/.grok/downloads/ (legacy layout — skips the grok-latest indirection).
-    // Permission errors are ignored
-    #[cfg(unix)]
-    for name in ["grok", "agent"] {
-        let system_link = std::path::PathBuf::from(format!("/usr/local/bin/{name}"));
-        if let Ok(existing_target) = tokio::fs::read_link(&system_link).await {
-            let target_str = existing_target.to_string_lossy();
-            if target_str.contains(".grok/downloads/") && !target_str.ends_with("grok-latest") {
-                let _ = atomic_symlink_swap(&binary_path, &system_link).await;
-            }
-        }
-    }
-
-    remove_stale_pager(&bin_dir).await;
-
-    eprintln!();
-
-    // Current, N-1, and any leftover a live process is still executing.
-    cleanup_old_downloads(&download_dir, "grok", &version).await;
-    cleanup_old_downloads(&download_dir, "grok-pager", &version).await;
-
-    // Persist installer to config.toml so future runs auto-detect gh-release.
     let _ = config::update_config(|st| {
         st.cli.installer = Some("gh-release".to_string());
     })
     .await;
-
     Ok(())
 }
 

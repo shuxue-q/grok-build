@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::fs;
@@ -11,7 +11,41 @@ use xai_grok_shell::util::grok_home::grok_home;
 
 const TTL_SECONDS_BEFORE_AUTO_UPDATE: Duration = Duration::from_secs(60 * 30);
 const NPM_PACKAGE: &str = "@xai-official/grok";
-pub const GH_RELEASE_REPO: &str = "xai-org-shared/grok-build";
+pub const GH_RELEASE_REPO: &str = "shuxue-q/grok-build";
+const GITHUB_API: &str = "https://api.github.com";
+
+/// Release repo for GitHub fetches. A trimmed, non-empty `GROK_UPDATE_REPO` overrides [`GH_RELEASE_REPO`].
+pub fn release_repo() -> String {
+    release_repo_from(std::env::var("GROK_UPDATE_REPO").ok().as_deref())
+}
+
+fn release_repo_from(override_repo: Option<&str>) -> String {
+    if let Some(repo) = override_repo {
+        let repo = repo.trim();
+        if !repo.is_empty() {
+            return repo.to_owned();
+        }
+    }
+    GH_RELEASE_REPO.to_owned()
+}
+
+/// GitHub API origin. `GROK_GITHUB_API_BASE` is honored only when it is a loopback URL (wiremock).
+fn github_api_base() -> String {
+    github_api_base_from(std::env::var("GROK_GITHUB_API_BASE").ok().as_deref())
+}
+
+fn github_api_base_from(override_base: Option<&str>) -> String {
+    if let Some(base) = override_base {
+        let base = base.trim().trim_end_matches('/');
+        if !base.is_empty() && is_loopback_base(base) {
+            return base.to_owned();
+        }
+        if !base.is_empty() {
+            tracing::warn!("GROK_GITHUB_API_BASE ignored: only loopback bases are honored");
+        }
+    }
+    GITHUB_API.to_owned()
+}
 
 /// Primary CLI base URL: Cloudflare-fronted x.ai endpoint with edge caching for binaries and origin-respecting no-cache for channel pointers.
 pub(crate) const CLI_BASE_URL_PRIMARY: &str = "https://x.ai/cli";
@@ -205,56 +239,155 @@ async fn fetch_npm_tag(tag: &str, npm_registry: Option<&str>) -> Result<String> 
     }
 }
 
-/// Fetch the latest version from GitHub Releases using `gh release list`.
-/// For alpha channel, fetches both pre-release and stable-only, returns the semver-greater.
-/// `gh release list --limit 1` orders by publication date, not semver, so we need both.
+/// Fetch the latest version from GitHub Releases over HTTPS. No `gh` CLI required.
+/// Alpha returns the highest semver among non-draft releases (stable and pre-release).
+/// Stable, enterprise, and any other channel read `/releases/latest`.
 #[doc(hidden)]
 pub async fn fetch_gh_release_version(channel: &str) -> Result<String> {
-    if channel == "alpha" {
-        let (with_pre, stable_only) = tokio::try_join!(
-            fetch_gh_release_latest(false),
-            fetch_gh_release_latest(true),
-        )?;
-        return semver_max(&with_pre, &stable_only);
-    }
-    fetch_gh_release_latest(true).await
+    fetch_github_latest_version(channel).await
 }
 
-async fn fetch_gh_release_latest(exclude_pre: bool) -> Result<String> {
-    let mut args = vec![
-        "release",
-        "list",
-        "--repo",
-        GH_RELEASE_REPO,
-        "--limit",
-        "1",
-        "--exclude-drafts",
-        "--json",
-        "tagName",
-        "--jq",
-        ".[0].tagName",
-    ];
-    if exclude_pre {
-        args.push("--exclude-pre-releases");
-    }
-    let mut cmd = Command::new("gh");
-    cmd.args(&args).stdin(std::process::Stdio::null());
-    xai_grok_tools::util::detach_command(&mut cmd);
-    cmd.envs(xai_grok_tools::util::pager_env());
-    let output = cmd.output().await?;
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    /// Kept so alpha considers both stable and pre-release tags. Selection is by semver, not this flag.
+    #[serde(default)]
+    #[allow(dead_code)]
+    prerelease: bool,
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("gh release list failed: {}", stderr.trim());
+/// Latest release version for `channel` from [`release_repo`] on [`github_api_base`].
+pub async fn fetch_github_latest_version(channel: &str) -> Result<String> {
+    fetch_github_latest_version_from_api_base(&github_api_base(), &release_repo(), channel).await
+}
+
+/// Same as [`fetch_github_latest_version`] with an explicit API origin and repo (wiremock).
+#[doc(hidden)]
+pub async fn fetch_github_latest_version_from_api_base(
+    api_base: &str,
+    repo: &str,
+    channel: &str,
+) -> Result<String> {
+    let client = github_api_client()?;
+    let api_base = api_base.trim_end_matches('/');
+    if channel == "alpha" {
+        let url = format!("{api_base}/repos/{repo}/releases?per_page=20");
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("GitHub releases list failed for {repo}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            anyhow::bail!("No releases found in {repo}");
+        }
+        if !status.is_success() {
+            anyhow::bail!("GitHub releases list failed: HTTP {status} for {repo}");
+        }
+        let releases: Vec<GithubRelease> = resp
+            .json()
+            .await
+            .with_context(|| format!("parse GitHub releases list for {repo}"))?;
+        return highest_release_version(&releases, repo);
     }
 
-    let tag = String::from_utf8(output.stdout)?.trim().to_string();
-    // Tags are formatted as "v0.1.141", strip the leading "v"
-    let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+    let url = format!("{api_base}/repos/{repo}/releases/latest");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GitHub latest release fetch failed for {repo}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("No releases found in {repo}");
+    }
+    if !status.is_success() {
+        anyhow::bail!("GitHub latest release fetch failed: HTTP {status} for {repo}");
+    }
+    let release: GithubRelease = resp
+        .json()
+        .await
+        .with_context(|| format!("parse GitHub latest release for {repo}"))?;
+    if release.draft {
+        anyhow::bail!("latest release for {repo} is a draft");
+    }
+    let version = strip_release_tag(&release.tag_name)
+        .with_context(|| format!("invalid release tag for {repo}: '{}'", release.tag_name))?;
     if version.is_empty() {
-        anyhow::bail!("No releases found in {}", GH_RELEASE_REPO);
+        anyhow::bail!("No releases found in {repo}");
     }
     Ok(version)
+}
+
+fn highest_release_version(releases: &[GithubRelease], repo: &str) -> Result<String> {
+    let mut best: Option<(semver::Version, String)> = None;
+    for rel in releases {
+        if rel.draft {
+            continue;
+        }
+        let Ok(version) = strip_release_tag(&rel.tag_name) else {
+            continue;
+        };
+        let Ok(parsed) = semver::Version::parse(&version) else {
+            continue;
+        };
+        let replace = match &best {
+            Some((current, _)) => parsed > *current,
+            None => true,
+        };
+        if replace {
+            best = Some((parsed, version));
+        }
+    }
+    best.map(|(_, version)| version)
+        .ok_or_else(|| anyhow::anyhow!("No releases found in {repo}"))
+}
+
+/// Strip one leading `v` and require a parseable semver. Returns the tag text, not a renormalized display.
+fn strip_release_tag(tag: &str) -> Result<String> {
+    let version = tag.trim().strip_prefix('v').unwrap_or(tag.trim());
+    if version.is_empty() {
+        anyhow::bail!("empty release tag");
+    }
+    semver::Version::parse(version)
+        .map_err(|err| anyhow::anyhow!("invalid semver '{version}': {err}"))?;
+    Ok(version.to_string())
+}
+
+fn github_token() -> Option<String> {
+    for name in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(raw) = std::env::var(name) {
+            let token = raw.trim();
+            if !token.is_empty() {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn github_api_client() -> Result<reqwest::Client> {
+    Ok(xai_grok_extra_ca::build_reqwest_client(|builder| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let user_agent = format!("grok-cli/{}", xai_grok_version::VERSION);
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&user_agent) {
+            headers.insert(reqwest::header::USER_AGENT, value);
+        }
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/vnd.github+json"),
+        );
+        if let Some(token) = github_token()
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+        builder
+            .default_headers(headers)
+            .timeout(Duration::from_secs(20))
+    })?)
 }
 
 /// No auth required; the upstream bucket is public. For the alpha channel, fetches both `alpha` and `stable` pointers and
@@ -364,13 +497,24 @@ async fn fetch_gcs_channel_pointer(channel: &str, base_url: &str) -> Result<Stri
 /// Fetch the latest version for the given installer type without writing the version cache.
 /// Use this when the caller needs to control when the cache is written.
 /// Auto-update, for example, should only cache after a successful install or when no update is needed.
+///
+/// `"npm"` uses `npm view`. Every other installer reads GitHub Releases for [`release_repo`], except when
+/// `GROK_CLI_BASE_URL` is a loopback base: those tests keep the GCS channel-pointer fetch.
+/// WinGet always asks for the stable channel.
 pub async fn fetch_latest_version(installer: &str, config: &UpdateConfig) -> Result<String> {
-    match installer {
-        "npm" => fetch_npm_version(&config.channel, config.npm_registry.as_deref()).await,
-        "gh-release" => fetch_gh_release_version(&config.channel).await,
-        // The WinGet package ships only stable releases, whatever channel is configured.
-        crate::winget::WINGET => fetch_gcs_version("stable").await,
-        _ => fetch_gcs_version(&config.channel).await,
+    if installer == "npm" {
+        return fetch_npm_version(&config.channel, config.npm_registry.as_deref()).await;
+    }
+    // The WinGet package ships only stable releases, whatever channel is configured.
+    let channel = if installer == crate::winget::WINGET {
+        "stable"
+    } else {
+        config.channel.as_str()
+    };
+    if let Some(base) = loopback_base_override() {
+        fetch_gcs_version_from_base(channel, &base).await
+    } else {
+        fetch_github_latest_version(channel).await
     }
 }
 
@@ -409,8 +553,8 @@ pub async fn write_version_cache(version: &str, stable_version: Option<&str>) {
 }
 
 /// Fetch the latest version for the given installer type and cache it. Each installer is fully independent: there is no
-/// cross-installer fallback. `"npm"`: uses `npm view` against the public registry; `"internal"`: reads the channel
-/// pointer from the public GCS bucket; `"gh-release"`: uses `gh release list` against GitHub Releases.
+/// cross-installer fallback. `"npm"`: uses `npm view` against the public registry. Other installers read GitHub
+/// Releases (or the loopback channel pointer when `GROK_CLI_BASE_URL` is set).
 pub async fn get_latest_version(installer: &str, config: &UpdateConfig) -> Result<String> {
     let version = fetch_latest_version(installer, config).await?;
     let stable_ptr = try_fetch_stable_pointer().await;
@@ -467,20 +611,24 @@ pub(crate) fn version_from_versioned_binary_name(name: &str, bin_prefix: &str) -
     Some(ver_str)
 }
 
-/// Best-effort: returns `None` on any failure, and `channel_label()` returns `""` until the next successful fetch. The
-/// entire operation is capped at 500 ms to keep startup and post-install paths fast. The stable pointer is only used to
-/// derive the `[alpha]`/`[stable]` channel label; it is never required for correctness.
+/// Best-effort: returns `None` on any failure, and `channel_label()` returns `""` until the next successful fetch.
+/// Loopback tests still read the GCS `stable` pointer (500 ms cap). Otherwise the stable GitHub release is fetched
+/// under a 1500 ms cap. The pointer only labels `[alpha]`/`[stable]`; it is never required for correctness.
 pub(crate) async fn try_fetch_stable_pointer() -> Option<String> {
-    tokio::time::timeout(Duration::from_millis(500), async {
-        for base in cli_base_urls() {
-            if let Ok(v) = fetch_gcs_channel_pointer("stable", &base).await {
-                return Some(v);
-            }
-        }
-        None
-    })
+    if let Some(base) = loopback_base_override() {
+        return tokio::time::timeout(Duration::from_millis(500), async move {
+            fetch_gcs_channel_pointer("stable", &base).await.ok()
+        })
+        .await
+        .unwrap_or(None);
+    }
+    tokio::time::timeout(
+        Duration::from_millis(1500),
+        fetch_github_latest_version("stable"),
+    )
     .await
-    .unwrap_or(None)
+    .ok()
+    .and_then(Result::ok)
 }
 
 /// Read the cached stable version from `~/.grok/version.json` (sync, for display).
@@ -750,5 +898,119 @@ mod tests {
             checked_at: "not-rfc3339".to_string(),
         };
         assert!(!bad.is_fresh(now, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn release_repo_uses_override_then_default() {
+        assert_eq!(release_repo_from(None), GH_RELEASE_REPO);
+        assert_eq!(release_repo_from(Some("  ")), GH_RELEASE_REPO);
+        assert_eq!(release_repo_from(Some("acme/grok")), "acme/grok");
+        assert_eq!(release_repo_from(Some("  acme/grok  ")), "acme/grok");
+    }
+
+    #[test]
+    fn github_api_base_accepts_only_loopback() {
+        assert_eq!(github_api_base_from(None), GITHUB_API);
+        assert_eq!(github_api_base_from(Some("")), GITHUB_API);
+        assert_eq!(
+            github_api_base_from(Some("https://api.github.com")),
+            GITHUB_API
+        );
+        assert_eq!(
+            github_api_base_from(Some("http://127.0.0.1:9/")),
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(
+            github_api_base_from(Some("http://localhost:9")),
+            "http://localhost:9"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_github_latest_stable_strips_v_prefix() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/shuxue-q/grok-build/releases/latest"))
+            .and(header("accept", "application/vnd.github+json"))
+            .and(header(
+                "user-agent",
+                format!("grok-cli/{}", xai_grok_version::VERSION).as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": "v1.0.105",
+                "draft": false,
+                "prerelease": false
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let version = fetch_github_latest_version_from_api_base(
+            &server.uri(),
+            "shuxue-q/grok-build",
+            "stable",
+        )
+        .await
+        .unwrap();
+        assert_eq!(version, "1.0.105");
+
+        let enterprise = fetch_github_latest_version_from_api_base(
+            &server.uri(),
+            "shuxue-q/grok-build",
+            "enterprise",
+        )
+        .await
+        .unwrap();
+        assert_eq!(enterprise, "1.0.105");
+    }
+
+    #[tokio::test]
+    async fn fetch_github_latest_alpha_picks_highest_semver_ignoring_drafts() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/grok/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"tag_name": "v1.0.100", "draft": false, "prerelease": false},
+                {"tag_name": "v1.0.110-alpha.2", "draft": false, "prerelease": true},
+                {"tag_name": "v9.0.0", "draft": true, "prerelease": false},
+                {"tag_name": "v1.0.109", "draft": false, "prerelease": false},
+                {"tag_name": "not-semver", "draft": false, "prerelease": true},
+                {"tag_name": "v1.0.110-alpha.1", "draft": false, "prerelease": true}
+            ])))
+            .mount(&server)
+            .await;
+
+        let version =
+            fetch_github_latest_version_from_api_base(&server.uri(), "acme/grok", "alpha")
+                .await
+                .unwrap();
+        assert_eq!(version, "1.0.110-alpha.2");
+    }
+
+    #[tokio::test]
+    async fn fetch_github_latest_404_names_the_repo() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/missing/grok/releases/latest"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let err =
+            fetch_github_latest_version_from_api_base(&server.uri(), "missing/grok", "stable")
+                .await
+                .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("missing/grok"), "{msg}");
+        assert!(msg.contains("No releases found"), "{msg}");
     }
 }

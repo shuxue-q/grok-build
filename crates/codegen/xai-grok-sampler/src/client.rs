@@ -604,8 +604,13 @@ impl SamplingClient {
             }
         }
 
-        // Always set User-Agent: per-session origin if available, else fallback.
-        {
+        // Default User-Agent only when the caller did not already set one.
+        // `extra_headers` and `env_http_headers` are applied above, so a supplied
+        // `User-Agent` is already in `headers`. Kimi Coding Plan
+        // (`api.kimi.com/coding/v1`, `api.kimi.ai/coding/v1`) rejects generic HTTP
+        // client User-Agents and requires a coding-agent string such as `KimiCLI/1.0`.
+        // Overwriting that header here makes those endpoints refuse the request.
+        if !headers.contains_key(USER_AGENT) {
             let ua_string = match config.origin_client.as_ref() {
                 Some(origin) => user_agent_string_for(origin),
                 None => user_agent_string_for(&OriginClientInfo {
@@ -2894,6 +2899,40 @@ mod tests {
     fn sampling_client_always_has_user_agent() {
         let client = SamplingClient::new(minimal_config()).expect("build");
         assert!(client.default_headers.contains_key(USER_AGENT));
+    }
+
+    /// Coding-plan base URLs keep the path segments in front of `chat/completions`.
+    #[test]
+    fn endpoint_template_joins_coding_plan_base_path() {
+        let template = EndpointTemplate::new(
+            "https://open.bigmodel.cn/api/coding/paas/v4",
+            &IndexMap::new(),
+        );
+        assert_eq!(
+            template.url_for_path("chat/completions"),
+            "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
+        );
+    }
+
+    /// A caller-supplied User-Agent must survive client construction.
+    /// Kimi Coding Plan rejects the generic `grok-shell/...` agent string.
+    #[test]
+    fn sampling_client_preserves_custom_user_agent_from_extra_headers() {
+        let mut extra_headers = IndexMap::new();
+        extra_headers.insert("User-Agent".to_string(), "KimiCLI/1.0".to_string());
+        let cfg = SamplerConfig {
+            extra_headers,
+            ..minimal_config()
+        };
+        let client = SamplingClient::new(cfg).expect("client should build");
+        assert_eq!(
+            client
+                .default_headers
+                .get(USER_AGENT)
+                .map(HeaderValue::as_bytes),
+            Some(b"KimiCLI/1.0".as_slice()),
+            "extra_headers User-Agent must not be replaced by the grok-shell default"
+        );
     }
 
     // Regression: a past change dropped HeaderInjector (traceparent) from sampling requests.

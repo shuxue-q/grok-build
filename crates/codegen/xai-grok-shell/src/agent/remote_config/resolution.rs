@@ -369,6 +369,52 @@ pub(crate) fn allowlist_excludes_all_message(cfg: &config::Config) -> String {
     }
 }
 
+/// Append built-in third-party presets that are not already in `catalog`.
+/// Global header and scalar defaults, plus reasoning-menu derivation, run on the new
+/// rows only. `IndexMap::extend` keeps the existing Grok entries first.
+fn append_standard_builtin_presets(
+    catalog: &mut IndexMap<String, ModelEntry>,
+    cfg: &config::Config,
+) {
+    if cfg.endpoints.has_custom_endpoint()
+        || CatalogSource::for_config(cfg) != CatalogSource::Standard
+    {
+        return;
+    }
+    let mut extra = IndexMap::new();
+    for (key, entry) in crate::agent::builtin_providers::builtin_preset_models(&cfg.model_providers)
+    {
+        if !catalog.contains_key(&key) {
+            extra.insert(key, entry);
+        }
+    }
+    if extra.is_empty() {
+        return;
+    }
+    for (key, entry) in extra.iter_mut() {
+        if let Some(provider) = entry.auth_provider.as_mut() {
+            if provider.is_fail_closed() {
+                continue;
+            }
+            let auth_config = cfg.auth_providers.get(&provider.name);
+            if auth_config.is_none() {
+                tracing::debug!(
+                    model_key = %key,
+                    provider = %provider.name,
+                    "provider ref has no trusted config; failing closed with an empty command"
+                );
+            }
+            provider.attach_trusted_config(auth_config);
+        }
+    }
+    config::apply_global_extra_headers(&mut extra, &cfg.models);
+    config::apply_global_scalar_defaults(&mut extra, &cfg.models);
+    for entry in extra.values_mut() {
+        entry.info.derive_reasoning_effort_fields();
+    }
+    catalog.extend(extra);
+}
+
 /// Single source of truth for the catalog.
 /// It keeps the sources [`CatalogSource`] allows, then applies `disabled_models`, `allowed_models`, and `hidden_models`.
 pub(crate) fn resolve_model_catalog(
@@ -378,6 +424,11 @@ pub(crate) fn resolve_model_catalog(
     let scope = (CatalogSource::for_config(cfg) == CatalogSource::ModelsEndpoint)
         .then(|| EndpointScope::new(cfg, prefetched.as_ref()));
     let mut catalog: IndexMap<String, ModelEntry> = config::resolve_model_list(cfg, prefetched);
+    // Subscribers receive a prefetched Grok list from cli-chat-proxy. Append presets
+    // after that list, and before disabled / allowed / hidden filters, so `/model`
+    // shows DeepSeek, GLM, Kimi, and Qwen without moving `grok-4.6`. A custom
+    // models endpoint never reaches this insert.
+    append_standard_builtin_presets(&mut catalog, cfg);
 
     if let Some(scope) = scope {
         let unlisted: Vec<String> = catalog

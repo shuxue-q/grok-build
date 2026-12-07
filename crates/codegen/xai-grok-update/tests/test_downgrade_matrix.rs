@@ -17,7 +17,7 @@ use serial_test::serial;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use common::{FakeBinGuard, reset_home, set_test_version, test_home};
+use common::{FakeBinGuard, LoopbackRelease, reset_home, set_test_version, test_home};
 use xai_grok_update::UpdateConfig;
 use xai_grok_update::auto_update::{
     auto_update_target, check_update_status, ensure_latest_on_disk, install_internal_from_base,
@@ -272,13 +272,14 @@ fn setup_npm(current_version: &str) -> FakeBinGuard {
     FakeBinGuard::install_npm()
 }
 
-fn setup_gh(current_version: &str) -> FakeBinGuard {
+async fn setup_gh(current_version: &str, pointer: &str) -> LoopbackRelease {
     let _ = test_home();
     reset_home();
     set_test_version(current_version);
     // SAFETY: serial_test ensures no race; reset_home clears this between tests.
     unsafe { std::env::set_var("GROK_INSTALLER", "gh-release") };
-    FakeBinGuard::install_gh()
+    // Hold the returned guard: `let _ =` would drop the server and clear GROK_CLI_BASE_URL immediately.
+    LoopbackRelease::start(pointer).await
 }
 
 // ── npm: never downgrades ──
@@ -336,8 +337,7 @@ async fn npm_drastically_old_registry_does_not_report_update() {
 #[tokio::test]
 #[serial]
 async fn gh_release_upgrade_reports_update() {
-    let g = setup_gh("0.2.5");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let _release = setup_gh("0.2.5", "0.2.7").await;
 
     let status = check_update_status(&make_config("stable")).await;
     assert!(status.update_available);
@@ -349,8 +349,7 @@ async fn gh_release_upgrade_reports_update() {
 async fn gh_release_rollback_not_advertised_by_check() {
     // `update --check` advertises upgrades only
     // A rollback still converges via the auto-install path (covered by the internal_install_* tests), not here
-    let g = setup_gh("0.2.7");
-    g.set_stable_only_stdout("v0.2.5\n");
+    let _release = setup_gh("0.2.7", "0.2.5").await;
 
     let status = check_update_status(&make_config("stable")).await;
     assert!(
@@ -364,8 +363,7 @@ async fn gh_release_rollback_not_advertised_by_check() {
 #[tokio::test]
 #[serial]
 async fn gh_release_same_version_no_update() {
-    let g = setup_gh("0.2.7");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let _release = setup_gh("0.2.7", "0.2.7").await;
 
     let status = check_update_status(&make_config("stable")).await;
     assert!(!status.update_available);
@@ -378,8 +376,7 @@ async fn gh_release_same_version_no_update() {
 #[tokio::test]
 #[serial]
 async fn auto_update_target_gh_release_rollback_returns_older() {
-    let g = setup_gh("0.2.26");
-    g.set_stable_only_stdout("v0.2.22\n");
+    let _release = setup_gh("0.2.26", "0.2.22").await;
 
     assert_eq!(
         auto_update_target(&make_config("stable")).await,
@@ -391,8 +388,7 @@ async fn auto_update_target_gh_release_rollback_returns_older() {
 #[tokio::test]
 #[serial]
 async fn auto_update_target_gh_release_upgrade_returns_newer() {
-    let g = setup_gh("0.2.5");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let _release = setup_gh("0.2.5", "0.2.7").await;
 
     assert_eq!(
         auto_update_target(&make_config("stable")).await,
@@ -403,8 +399,7 @@ async fn auto_update_target_gh_release_upgrade_returns_newer() {
 #[tokio::test]
 #[serial]
 async fn auto_update_target_gh_release_same_version_returns_none() {
-    let g = setup_gh("0.2.7");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let _release = setup_gh("0.2.7", "0.2.7").await;
 
     assert_eq!(auto_update_target(&make_config("stable")).await, None);
 }
@@ -458,25 +453,23 @@ async fn installed_on_disk_version_reads_symlink_target() {
 #[serial]
 async fn ensure_latest_skips_download_when_disk_current_but_still_relaunches() {
     // Running 0.2.5, pointer 0.2.7, disk already at 0.2.7 (another process downloaded it): no download, but the stale running process must relaunch
-    let g = setup_gh("0.2.5");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let release = setup_gh("0.2.5", "0.2.7").await;
     fake_managed_install("0.2.7");
 
     let outcome = ensure_latest_on_disk(&make_config("stable")).await.unwrap();
     assert_eq!(outcome.installed, None, "must not re-download");
     assert!(outcome.relaunch_needed, "running 0.2.5 < disk 0.2.7");
-    assert!(
-        !g.args_log().iter().any(|l| l.contains("release download")),
-        "no gh download invocation expected, got: {:?}",
-        g.args_log()
+    assert_eq!(
+        release.plain_downloads().await,
+        0,
+        "a binary already on disk must not be downloaded"
     );
 }
 
 #[tokio::test]
 #[serial]
 async fn ensure_latest_noop_when_running_and_disk_current() {
-    let g = setup_gh("0.2.7");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let _release = setup_gh("0.2.7", "0.2.7").await;
     fake_managed_install("0.2.7");
 
     let outcome = ensure_latest_on_disk(&make_config("stable")).await.unwrap();
@@ -489,8 +482,7 @@ async fn ensure_latest_noop_when_running_and_disk_current() {
 async fn ensure_latest_relaunches_onto_rolled_back_disk() {
     // Pointer rolled back to 0.2.22 and the disk already converged
     // A running 0.2.26 leader must relaunch onto the older binary (gh-release is an authoritative installer, so downgrades are allowed)
-    let g = setup_gh("0.2.26");
-    g.set_stable_only_stdout("v0.2.22\n");
+    let _release = setup_gh("0.2.26", "0.2.22").await;
     fake_managed_install("0.2.22");
 
     let outcome = ensure_latest_on_disk(&make_config("stable")).await.unwrap();
@@ -519,8 +511,7 @@ async fn npm_user_upgraded_then_stable_rolled_back_stays_on_newer() {
 #[serial]
 async fn gh_release_user_ahead_of_pointer_check_reports_no_update() {
     // User manually installed 0.2.26 (ahead of the stable pointer 0.2.22); `update --check` must not present the older pointer as a new version
-    let g = setup_gh("0.2.26");
-    g.set_stable_only_stdout("v0.2.22\n");
+    let _release = setup_gh("0.2.26", "0.2.22").await;
 
     let status = check_update_status(&make_config("stable")).await;
     assert!(

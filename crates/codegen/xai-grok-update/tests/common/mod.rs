@@ -69,6 +69,67 @@ pub fn reset_home() {
         std::env::remove_var("GROK_TEST_VERSION");
         std::env::remove_var("NPM_TOKEN");
         std::env::remove_var("GROK_INSTALLER");
+        std::env::remove_var("GROK_CLI_BASE_URL");
+        std::env::remove_var("GROK_GITHUB_API_BASE");
+        std::env::remove_var("GROK_UPDATE_REPO");
+    }
+}
+
+/// Loopback stand-in for a GitHub release channel pointer plus the plain binary.
+/// `fetch_latest_version` and `install_gh_release` follow `GROK_CLI_BASE_URL` when it is loopback,
+/// so gh-release tests never shell out to `gh` or touch github.com.
+pub struct LoopbackRelease {
+    pub server: wiremock::MockServer,
+    version: String,
+    platform: String,
+}
+
+impl LoopbackRelease {
+    /// Serve `GET /stable` as a plain semver (no `v` prefix) and `GET /grok-{version}-{platform}`
+    /// as a smoke-test script. Sets `GROK_CLI_BASE_URL` until drop.
+    pub async fn start(version: &str) -> Self {
+        let server = wiremock::MockServer::start().await;
+        let platform = host_platform();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/stable"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(version))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/grok-{version}-{platform}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_bytes(small_good_artifact()),
+            )
+            .mount(&server)
+            .await;
+        // SAFETY: callers are `#[serial]`; Drop and `reset_home` clear the var.
+        unsafe { std::env::set_var("GROK_CLI_BASE_URL", server.uri()) };
+        Self {
+            server,
+            version: version.to_string(),
+            platform,
+        }
+    }
+
+    /// GETs of the plain versioned binary. HEAD probes and compressed 404s are ignored.
+    pub async fn plain_downloads(&self) -> usize {
+        let path = format!("/grok-{}-{}", self.version, self.platform);
+        self.server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|req| req.method.as_str() == "GET" && req.url.path() == path)
+            .count()
+    }
+}
+
+impl Drop for LoopbackRelease {
+    fn drop(&mut self) {
+        // SAFETY: callers are `#[serial]`.
+        unsafe { std::env::remove_var("GROK_CLI_BASE_URL") };
     }
 }
 

@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config perl
+
+      - name: Install protoc 29.3
+        shell: bash
+        env:
+          PROTOC_ZIP: protoc-29.3-linux-x86_64.zip
+        run: |
+          set -euo pipefail
+          root="${RUNNER_TEMP}/protoc"
+          mkdir -p "${root}"
+          curl -fsSL -o "${RUNNER_TEMP}/${PROTOC_ZIP}" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/${PROTOC_ZIP}"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -q -o "${RUNNER_TEMP}/${PROTOC_ZIP}" -d "${root}"
+            else
+              pwsh -NoProfile -Command "Expand-Archive -LiteralPath '${RUNNER_TEMP}/${PROTOC_ZIP}' -DestinationPath '${root}' -Force"
+            fi
+            bin_dir="$(cygpath -w "${root}/bin")"
+            protoc_path="$(cygpath -w "${root}/bin/protoc.exe")"
+            printf '%s\n' "${bin_dir}" >> "${GITHUB_PATH}"
+            printf 'PROTOC=%s\n' "${protoc_path}" >> "${GITHUB_ENV}"
+            printf 'MSYS2_ENV_CONV_EXCL=PROTOC\n' >> "${GITHUB_ENV}"
+          else
+            unzip -q -o "${RUNNER_TEMP}/${PROTOC_ZIP}" -d "${root}"
+            chmod +x "${root}/bin/protoc"
+            printf '%s\n' "${root}/bin" >> "${GITHUB_PATH}"
+            printf 'PROTOC=%s\n' "${root}/bin/protoc" >> "${GITHUB_ENV}"
+          fi
+          export PATH="${root}/bin:${PATH}"
+          protoc --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Check install.sh
+        run: bash -n install.sh
+
+      - name: Check install.ps1
+        run: pwsh -NoProfile -Command '$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile("install.ps1", [ref]$null, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }'
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo check
+        run: cargo check -p xai-grok-pager-bin --locked
+
+      - name: cargo test libraries
+        run: cargo test -p xai-grok-models -p xai-grok-update -p xai-grok-sampler --locked
+
+      - name: cargo test builtin providers
+        run: cargo test -p xai-grok-shell --lib builtin_providers --locked

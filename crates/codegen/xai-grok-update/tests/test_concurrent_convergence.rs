@@ -11,7 +11,7 @@
 //! Two layers are exercised here:
 //!
 //! - **Convergence** (`ensure_latest_on_disk`, `run_update`): a sequential updater finds the target already on disk and skips the download.
-//!   The artifact server and fake `gh` count downloads so the skip is asserted, not assumed.
+//!   The artifact server and the loopback release base count downloads so the skip is asserted, not assumed.
 //! - **Race integrity** (`install_internal_from_base` run concurrently): the same-instant race is accepted as rare.
 //!   These tests pin the property that makes it acceptable: concurrent installs (same or *different* versions) never corrupt the active binary.
 //!   Before per-attempt temp names, every `0.1.x` download shared one `grok-0.1.tmp` (`with_extension("tmp")` eats everything after the last dot).
@@ -28,8 +28,8 @@ use serial_test::serial;
 
 use common::artifact_server::ArtifactServer;
 use common::{
-    FakeBinGuard, can_exec_shell_scripts, host_platform, make_update_config, reset_home,
-    set_test_version, small_good_artifact, test_home,
+    FakeBinGuard, LoopbackRelease, can_exec_shell_scripts, host_platform, make_update_config,
+    reset_home, set_test_version, small_good_artifact, test_home,
 };
 use xai_grok_update::auto_update::{
     CliUpdateTrigger, ensure_latest_on_disk, install_internal_from_base, run_update,
@@ -87,51 +87,13 @@ fn fake_managed_install(version: &str) {
     .unwrap();
 }
 
-/// Fake `gh` that logs argv to `<dir>/gh-args.log`.
-/// It answers `release list --exclude-pre-releases` from `<dir>/gh-stable-only-stdout`.
-/// For `release download ... --output <path>` it writes an executable `exit 0` script to the output path.
-fn fake_gh_serving_releases(dir: &std::path::Path) -> String {
-    let dq = format!("'{}'", dir.to_string_lossy().replace('\'', "'\\''"));
-    format!(
-        r#"#!/bin/sh
-echo "$@" >> {dq}/gh-args.log
-case "$*" in
-  *"release list"*)
-    if [ -f {dq}/gh-stable-only-stdout ]; then cat {dq}/gh-stable-only-stdout; fi
-    ;;
-  *"release download"*)
-    out=""
-    prev=""
-    for a in "$@"; do
-      if [ "$prev" = "--output" ]; then out="$a"; fi
-      prev="$a"
-    done
-    if [ -n "$out" ]; then
-      printf '#!/bin/sh\nexit 0\n' > "$out"
-      chmod +x "$out"
-    fi
-    ;;
-esac
-exit 0
-"#
-    )
-}
-
-/// Count `release download` invocations in the fake gh's argv log.
-fn gh_download_count(g: &FakeBinGuard) -> usize {
-    g.args_log()
-        .iter()
-        .filter(|l| l.contains("release download"))
-        .count()
-}
-
-fn setup_gh_release(running_version: &str) -> FakeBinGuard {
+async fn setup_gh_release(running_version: &str, pointer: &str) -> LoopbackRelease {
     let _ = test_home();
     reset_home();
     set_test_version(running_version);
     // SAFETY: serial_test ensures no race; reset_home clears this between tests.
     unsafe { std::env::set_var("GROK_INSTALLER", "gh-release") };
-    FakeBinGuard::install("gh", fake_gh_serving_releases)
+    LoopbackRelease::start(pointer).await
 }
 
 // Convergence: ensure_latest_on_disk downloads once, then every subsequent pass (the leader's hourly re-entry) converges
@@ -145,15 +107,14 @@ async fn ensure_latest_downloads_once_then_converges_without_redownload() {
         eprintln!("skipping: shell scripts cannot execute in this sandbox");
         return;
     }
-    let g = setup_gh_release("0.2.5");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let release = setup_gh_release("0.2.5", "0.2.7").await;
     let cfg = make_update_config("stable");
 
     // Pass 1: disk is empty, so it downloads and installs
     let first = ensure_latest_on_disk(&cfg).await.unwrap();
     assert_eq!(first.installed.as_deref(), Some("0.2.7"));
     assert!(first.relaunch_needed, "running 0.2.5 < disk 0.2.7");
-    assert_eq!(gh_download_count(&g), 1, "first pass downloads");
+    assert_eq!(release.plain_downloads().await, 1, "first pass downloads");
     assert_eq!(installed_on_disk_version().as_deref(), Some("0.2.7"));
 
     // Pass 2, the hourly re-entry that used to re-download: disk is already current, so no download
@@ -162,7 +123,7 @@ async fn ensure_latest_downloads_once_then_converges_without_redownload() {
     assert_eq!(second.installed, None, "second pass must not re-download");
     assert!(second.relaunch_needed, "still running 0.2.5 < disk 0.2.7");
     assert_eq!(
-        gh_download_count(&g),
+        release.plain_downloads().await,
         1,
         "hourly re-entry must not download again"
     );
@@ -179,8 +140,7 @@ async fn run_update_skips_download_when_disk_already_current() {
         eprintln!("skipping: shell scripts cannot execute in this sandbox");
         return;
     }
-    let g = setup_gh_release("0.2.5");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let release = setup_gh_release("0.2.5", "0.2.7").await;
     // Another process (TUI background download) already installed 0.2.7.
     fake_managed_install("0.2.7");
     let mut cfg = make_update_config("stable");
@@ -196,7 +156,7 @@ async fn run_update_skips_download_when_disk_already_current() {
          signals stale leaders to relaunch"
     );
     assert_eq!(
-        gh_download_count(&g),
+        release.plain_downloads().await,
         0,
         "a binary someone else installed must not be downloaded again"
     );
@@ -209,8 +169,7 @@ async fn run_update_force_still_redownloads_when_disk_current() {
         eprintln!("skipping: shell scripts cannot execute in this sandbox");
         return;
     }
-    let g = setup_gh_release("0.2.7");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let release = setup_gh_release("0.2.7", "0.2.7").await;
     fake_managed_install("0.2.7");
     let mut cfg = make_update_config("stable");
 
@@ -220,7 +179,7 @@ async fn run_update_force_still_redownloads_when_disk_current() {
 
     assert_eq!(result.as_deref(), Some("0.2.7"));
     assert_eq!(
-        gh_download_count(&g),
+        release.plain_downloads().await,
         1,
         "--force must bypass the disk-current skip and reinstall"
     );
@@ -347,8 +306,7 @@ async fn ensure_latest_repairs_dangling_symlink_by_downloading() {
     }
     // Dangling symlink and stale running process: the probe returns None, so the decision falls back to the running version
     // The download then runs, repairing the install instead of wedging on "already up to date"
-    let g = setup_gh_release("0.2.5");
-    g.set_stable_only_stdout("v0.2.7\n");
+    let release = setup_gh_release("0.2.5", "0.2.7").await;
     let home = test_home();
     let platform = host_platform();
     fake_managed_install("0.2.7");
@@ -366,7 +324,7 @@ async fn ensure_latest_repairs_dangling_symlink_by_downloading() {
         Some("0.2.7"),
         "dangling symlink must be repaired by an actual download"
     );
-    assert_eq!(gh_download_count(&g), 1);
+    assert_eq!(release.plain_downloads().await, 1);
     assert_eq!(
         installed_on_disk_version().as_deref(),
         Some("0.2.7"),

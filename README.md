@@ -1,3 +1,79 @@
+<!-- FORK-CUSTOM-START -->
+
+**Fork:** [shuxue-q/grok-build](https://github.com/shuxue-q/grok-build) publishes its own releases and tracks [xai-org/grok-build](https://github.com/xai-org/grok-build). The upstream README continues below this block.
+
+## Install
+
+macOS, Linux, or Git Bash:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/shuxue-q/grok-build/main/install.sh | bash
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/shuxue-q/grok-build/main/install.ps1 | iex
+```
+
+## Official Grok subscription
+
+`grok login` works out of the box. The default model is `grok-4.6`. Built-in third-party providers are extra catalog entries and do not replace that login.
+
+## Built-in providers
+
+Export an API key, or set `api_key` in `~/.grok/config.toml`. The first non-empty env var in the list wins. Preset ids are the names you pass to `grok -m`, `/model`, and `[models] default`. The value after the arrow is the model id sent to the API.
+
+`glm`, `kimi`, and `qwen` are aliases of `glm-cn`, `kimi-cn`, and `qwen-cn`. Presets look up the canonical id, so `[model_providers.glm]` does not override the `glm-cn` preset. Set `[model_providers.glm-cn]` or the env var. Kimi coding presets send `User-Agent: KimiCLI/1.0`.
+
+| Provider | Alias | base_url | Env vars (first set wins) | Presets (id → API model) |
+| --- | --- | --- | --- | --- |
+| `deepseek` | | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | `deepseek-chat` → `deepseek-chat`, `deepseek-reasoner` → `deepseek-reasoner` |
+| `glm-cn` | `glm` | `https://open.bigmodel.cn/api/paas/v4` | `GLM_CN_API_KEY`, `ZHIPU_API_KEY`, `BIGMODEL_API_KEY`, `GLM_API_KEY` | `glm-cn` → `glm-5` |
+| `glm-coding-cn` | | `https://open.bigmodel.cn/api/coding/paas/v4` | `GLM_CODING_CN_API_KEY`, `GLM_CODING_API_KEY`, `ZHIPU_CODING_API_KEY`, `ZHIPU_API_KEY`, `GLM_API_KEY` | `glm-coding-cn` → `glm-5`, `glm-4.7-coding-cn` → `glm-4.7` |
+| `glm-intl` | | `https://api.z.ai/api/paas/v4` | `GLM_INTL_API_KEY`, `ZAI_API_KEY`, `GLM_API_KEY` | `glm-intl` → `glm-5` |
+| `glm-coding-intl` | | `https://api.z.ai/api/coding/paas/v4` | `GLM_CODING_INTL_API_KEY`, `ZAI_CODING_API_KEY`, `ZAI_API_KEY`, `GLM_API_KEY` | `glm-coding-intl` → `glm-5`, `glm-4.7-coding-intl` → `glm-4.7` |
+| `kimi-cn` | `kimi` | `https://api.moonshot.cn/v1` | `KIMI_CN_API_KEY`, `MOONSHOT_CN_API_KEY`, `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `kimi-cn` → `kimi-k2.5` |
+| `kimi-coding-cn` | | `https://api.kimi.com/coding/v1` | `KIMI_CODING_CN_API_KEY`, `KIMI_CODING_API_KEY`, `KIMI_CODE_API_KEY`, `KIMI_API_KEY` | `kimi-coding-cn` → `kimi-for-coding`, `kimi-k2.5-coding-cn` → `kimi-k2.5` |
+| `kimi-intl` | | `https://api.moonshot.ai/v1` | `KIMI_INTL_API_KEY`, `MOONSHOT_INTL_API_KEY`, `MOONSHOT_API_KEY`, `KIMI_API_KEY` | `kimi-intl` → `kimi-k2.5` |
+| `kimi-coding-intl` | | `https://api.kimi.ai/coding/v1` | `KIMI_CODING_INTL_API_KEY`, `KIMI_CODING_API_KEY`, `KIMI_CODE_API_KEY`, `KIMI_API_KEY` | `kimi-coding-intl` → `kimi-for-coding`, `kimi-k2.5-coding-intl` → `kimi-k2.5` |
+| `qwen-cn` | `qwen` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `QWEN_CN_API_KEY`, `DASHSCOPE_API_KEY`, `QWEN_API_KEY` | `qwen-cn` → `qwen3-coder-plus`, `qwen-max-cn` → `qwen3-max` |
+| `qwen-coding-cn` | | `https://coding.dashscope.aliyuncs.com/v1` | `QWEN_CODING_CN_API_KEY`, `DASHSCOPE_CODING_API_KEY`, `DASHSCOPE_API_KEY`, `QWEN_API_KEY` | `qwen-coding-cn` → `qwen3-coder-plus`, `qwen3.5-plus-coding-cn` → `qwen3.5-plus` |
+| `qwen-intl` | | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `QWEN_INTL_API_KEY`, `DASHSCOPE_INTL_API_KEY`, `DASHSCOPE_API_KEY`, `QWEN_API_KEY` | `qwen-intl` → `qwen3-coder-plus`, `qwen-max-intl` → `qwen3-max` |
+| `qwen-coding-intl` | | `https://coding-intl.dashscope.aliyuncs.com/v1` | `QWEN_CODING_INTL_API_KEY`, `DASHSCOPE_CODING_INTL_API_KEY`, `DASHSCOPE_INTL_API_KEY`, `DASHSCOPE_API_KEY`, `QWEN_API_KEY` | `qwen-coding-intl` → `qwen3-coder-plus`, `qwen3.5-plus-coding-intl` → `qwen3.5-plus` |
+
+```sh
+export DEEPSEEK_API_KEY=sk-...
+grok -m deepseek-chat
+```
+
+```toml
+# ~/.grok/config.toml
+# Delete [models] to keep grok-4.6 after `grok login`.
+
+[models]
+default = "deepseek-chat"
+
+# Optional. base_url and env_key already come from the built-in provider.
+# A non-empty api_key replaces the environment variable.
+[model_providers.deepseek]
+api_key = "sk-..."
+```
+
+## Updates and upstream sync
+
+`grok update` downloads GitHub Releases from `shuxue-q/grok-build`. Asset names:
+
+- Unix: `grok-<version>-<platform>.gz` (raw binary) and `grok-<version>-<platform>.tar.gz` (member `grok`)
+- Windows: `grok-<version>-windows-x86_64.exe.gz` and `grok-<version>-windows-x86_64.zip` (member `grok.exe`)
+- `SHA256SUMS` covers every `grok-*` asset
+
+`<platform>` is `macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`, or `windows-x86_64`.
+
+[Sync Upstream](.github/workflows/sync-upstream.yml) runs daily at 02:00 UTC. A clean merge of `xai-org/grok-build` `main` is pushed to this fork's `main`. On conflicts, `main` stays as it is and the workflow opens `sync/upstream-<sha>` for manual resolution.
+
+<!-- FORK-CUSTOM-END -->
+
 <div align="center">
 
 <h1>
