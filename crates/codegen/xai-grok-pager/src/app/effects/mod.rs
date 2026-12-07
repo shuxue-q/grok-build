@@ -2242,6 +2242,29 @@ pub(crate) fn execute(
             );
             persist_hint(tasks, config_key, mode.as_config_str(), "worktree mode");
         }
+        Effect::PersistProviderKey { id, key } => {
+            let tx = acp_tx.clone();
+            tasks.spawn(async move {
+                let saved = tokio::task::spawn_blocking(move || {
+                    xai_grok_shell::config::save_provider_key(&id, &key.0)
+                })
+                .await
+                .unwrap_or(Err("Could not save provider key"));
+                let result = match saved {
+                    Ok(()) => {
+                        let params = serde_json::value::to_raw_value(&serde_json::json!({}))
+                            .expect("static reload params");
+                        let req = acp::ExtRequest::new("x.ai/internal/reload_models", params.into());
+                        acp_send_bounded(req, &tx, "reload model providers")
+                            .await
+                            .map(|_| ())
+                            .map_err(|_| "Key saved, but Grok could not reload the model catalog")
+                    }
+                    Err(msg) => Err(msg),
+                };
+                TaskResult::ProviderKeyPersisted { result }
+            });
+        }
         Effect::PersistPreferredModel { model_id, reasoning_effort } => {
             let model_id_str = model_id.0.to_string();
             tasks

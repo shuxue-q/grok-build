@@ -1042,6 +1042,7 @@ pub struct AppView {
     pub relaunch: Option<ScreenModeRelaunch>,
     /// Whether importable `.claude/` settings were detected at startup.
     pub has_claude_import: bool,
+    pub provider_dialog: Option<crate::views::provider_dialog::ProviderDialog>,
     /// When set, the welcome screen renders an interactive import modal instead of normal content.
     pub import_claude_modal: Option<crate::views::import_claude_modal::ImportClaudeModalState>,
     /// Doc viewer overlay for the welcome screen (release notes via Ctrl+L).
@@ -1560,6 +1561,7 @@ impl AppView {
             relaunch: None,
             has_claude_import: false,
             import_claude_modal: None,
+            provider_dialog: None,
             welcome_doc_viewer: None,
             screen_mode: ScreenMode::Inline,
             pending_screen_mode_switch: None,
@@ -2230,6 +2232,9 @@ impl AppView {
             matches!(ev, Event::Paste(_)) || paste_provenance == PasteProvenance::Terminal,
             "non-paste events cannot carry paste provenance"
         );
+        if let Some(dialog) = self.provider_dialog.as_mut() {
+            return dialog.input(ev);
+        }
         let normalized = self.keyboard_normalizer.rescue(ev);
         let ev: &Event = &normalized;
         let key_event = match ev {
@@ -3670,6 +3675,9 @@ fn handle_welcome_input(ev: &Event, ctx: &mut WelcomeInputCtx<'_>) -> InputOutco
                 }
             }
             AuthState::Pending { .. } => {
+                if key!('p').matches(key) {
+                    return InputOutcome::Action(Action::OpenProviders);
+                }
                 if key!('q').matches(key)
                     || key!('c', CONTROL).matches(key)
                     || key!('d', CONTROL).matches(key)
@@ -4018,9 +4026,10 @@ fn handle_menu_nav(
     }
 }
 /// Dispatch an action for a welcome menu item when not yet authenticated.
-/// Menu layout: item 0 is Login, item 1 is Quit.
+/// Login, quit, or configure a model provider.
 fn dispatch_pending_menu_action(index: usize) -> InputOutcome {
     match index {
+        2 => InputOutcome::Action(Action::OpenProviders),
         0 => InputOutcome::Action(Action::Login),
         1 => InputOutcome::Action(Action::Quit),
         _ => InputOutcome::Unchanged,
@@ -4228,6 +4237,18 @@ impl AppView {
         crate::memory_release::run_deferred_release();
     }
     fn draw_inner(&mut self, terminal: &mut PagerTerminal) {
+        if let Some(dialog) = &self.provider_dialog {
+            crate::render::draw::draw_frame(
+                terminal,
+                &mut self.cursor,
+                crate::terminal::terminal_context(),
+                |frame, _| {
+                    dialog.draw(frame);
+                    (None, None)
+                },
+            );
+            return;
+        }
         self.resync_announcement_slash_gate_on_divergence();
         if self.screen_mode.is_minimal() {
             if let Some(hooks) = crate::minimal_hook::hooks() {

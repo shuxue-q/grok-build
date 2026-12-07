@@ -355,7 +355,7 @@ const PRESETS: &[PresetModel] = &[
         wire: "step-5",
         provider: "stepfun",
         name: "Step-5 (StepFun)",
-        context_window: 256_000,
+        context_window: 1_000_000,
     },
 ];
 
@@ -384,6 +384,60 @@ fn provider_config(spec: &BuiltinProvider) -> ModelProviderConfig {
         extra_headers,
         ..Default::default()
     }
+}
+
+/// Displayable credential status for the provider editor. No key material crosses this boundary.
+pub struct ProviderStatus {
+    pub id: String,
+    pub base_url: String,
+    pub source: Option<String>,
+    pub env_keys: Vec<String>,
+}
+
+pub fn provider_statuses() -> Result<Vec<ProviderStatus>, &'static str> {
+    let cfg = crate::config::load_agent_config_disk_only()
+        .map_err(|_| "Could not read the Grok configuration")?;
+    let ids = PROVIDERS.iter().map(|p| p.id).chain(
+        cfg.model_providers
+            .keys()
+            .map(String::as_str)
+            .filter(|id| !PROVIDERS.iter().any(|p| p.id == *id)),
+    );
+    Ok(ids
+        .filter_map(|id| {
+            let provider = resolve_provider_config(id, cfg.model_providers.get(id))?;
+            let env_keys: Vec<String> = provider
+                .env_key
+                .as_ref()
+                .map(|keys| keys.names().into_iter().map(str::to_owned).collect())
+                .unwrap_or_default();
+            let source = if provider
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+            {
+                Some("config.toml".into())
+            } else if let Some(name) = env_keys.iter().find(|name| {
+                xai_grok_login::auth_method::read_env_var(name).is_ok_and(|v| !v.trim().is_empty())
+            }) {
+                Some(name.clone())
+            } else {
+                provider
+                    .auth_provider
+                    .as_ref()
+                    .and_then(|name| cfg.auth_providers.get(name))
+                    .or(provider.auth.as_ref())
+                    .filter(|auth| auth.is_usable())
+                    .map(|_| "credential helper".into())
+            };
+            Some(ProviderStatus {
+                id: id.to_owned(),
+                base_url: provider.base_url.unwrap_or_default(),
+                source,
+                env_keys,
+            })
+        })
+        .collect())
 }
 
 /// Env var names advertised by built-in providers, in definition order.
@@ -577,6 +631,26 @@ mod tests {
         }
         names.extend(["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_DEFAULT_MODEL"]);
         names.into_iter().map(EnvGuard::unset).collect()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn picker_requires_the_matching_provider_key() {
+        let _env = unset_credential_env();
+        let cfg = Config::default();
+        let catalog = resolve_model_catalog(&cfg, None);
+        let picker = |session, config| {
+            super::super::remote_config::available_models(&catalog, session, config)
+                .into_keys()
+                .map(|id| id.0.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(picker(false, None).is_empty());
+        let signed_in = picker(true, Some(&cfg));
+        assert!(!signed_in.is_empty());
+        assert!(!signed_in.iter().any(|id| id == "step-5"));
+        let _step = EnvGuard::set("STEPFUN_API_KEY", "test-step-key");
+        assert_eq!(picker(false, None), ["step-5"]);
     }
 
     fn provider_base_url(id: &str) -> String {
@@ -866,7 +940,7 @@ mod tests {
                 "Qwen3.5 Plus (Intl Coding Plan)",
                 256_000,
             ),
-            ("step-5", "step-5", "stepfun", "Step-5 (StepFun)", 256_000),
+            ("step-5", "step-5", "stepfun", "Step-5 (StepFun)", 1_000_000),
         ];
         let presets = builtin_preset_models(&IndexMap::new());
         assert_eq!(presets.len(), expected.len());

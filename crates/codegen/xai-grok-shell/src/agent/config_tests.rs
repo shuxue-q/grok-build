@@ -2776,7 +2776,7 @@ fn hidden_model_excluded_from_acp_but_kept_in_catalog() {
     .unwrap();
     let cfg = Config::new_from_toml_cfg(&raw_config).unwrap();
     let catalog = resolve_model_catalog(&cfg, None);
-    let available = available_models(&catalog, true);
+    let available = available_models(&catalog, true, Some(&cfg));
     assert!(
         catalog.contains_key("visible-model"),
         "visible model missing from catalog"
@@ -2825,8 +2825,9 @@ fn hidden_models_kept_in_catalog_but_not_in_acp() {
             "#,
     )
     .unwrap();
-    let catalog = resolve_model_catalog(&Config::new_from_toml_cfg(&raw).unwrap(), None);
-    let available = available_models(&catalog, true);
+    let cfg = Config::new_from_toml_cfg(&raw).unwrap();
+    let catalog = resolve_model_catalog(&cfg, None);
+    let available = available_models(&catalog, true, Some(&cfg));
     assert!(catalog.contains_key("to-hide"));
     assert!(catalog.get("to-hide").is_some_and(|c| c.info.hidden));
     assert!(!available.values().any(|m| m.name == "to-hide"));
@@ -2935,10 +2936,10 @@ fn supported_in_api_false_hides_from_api_key_users() {
     let catalog = resolve_model_catalog(&cfg, None);
     assert!(catalog.contains_key("oauth-only-model"));
     assert!(catalog.contains_key("public-model"));
-    let api_available = available_models(&catalog, false);
+    let api_available = available_models(&catalog, false, Some(&cfg));
     assert!(!api_available.values().any(|m| m.name == "oauth-only-model"));
     assert!(api_available.values().any(|m| m.name == "public-model"));
-    let oauth_available = available_models(&catalog, true);
+    let oauth_available = available_models(&catalog, true, Some(&cfg));
     assert!(
         oauth_available
             .values()

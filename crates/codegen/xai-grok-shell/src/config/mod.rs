@@ -1538,6 +1538,38 @@ fn update_config_toml_locked(
     )?;
     Ok(())
 }
+/// Persist a provider key in the user configuration, preserving comments and other tables.
+/// Errors omit parser input because it may contain other credentials.
+pub fn save_provider_key(id: &str, key: &str) -> Result<(), &'static str> {
+    let home = crate::util::grok_home::grok_home();
+    let key = key.trim();
+    if key.is_empty() || key.chars().any(char::is_control) {
+        return Err("Enter a single, non-empty API key");
+    }
+    let path = home.join("config.toml");
+    let _lock =
+        crate::util::config::acquire_init_lock(&home).map_err(|_| "Could not lock config.toml")?;
+    let (dest, contents) =
+        crate::util::config::read_follow_bound(&path).map_err(|_| "Could not read config.toml")?;
+    let mut doc = contents
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| "Invalid config.toml")?;
+    let providers = doc
+        .entry("model_providers")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .ok_or("model_providers must be a table")?;
+    let provider = providers
+        .entry(id)
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .ok_or("Provider configuration must be a table")?;
+    provider.insert("api_key", toml_edit::value(key));
+    let dest = crate::util::config::require_same_user_config_dest(&path, &dest)
+        .map_err(|_| "Configuration path changed")?;
+    xai_grok_config::fs_atomic::write_atomically_bound(&dest, &doc.to_string(), Some(0o600))
+        .map_err(|_| "Could not save config.toml")
+}
 /// Append `value` to the `[plugins].<list>` string array (created if missing)
 /// unless already present. Returns whether the config changed.
 fn plugins_list_add(

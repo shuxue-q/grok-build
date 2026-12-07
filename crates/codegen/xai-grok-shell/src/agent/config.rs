@@ -4041,6 +4041,36 @@ impl ModelEntry {
     pub(crate) fn own_credential(&self) -> Option<String> {
         first_own_credential(self.api_key.as_deref(), self.env_key.as_ref())
     }
+    /// Check credential availability without minting a token or contacting a provider.
+    pub(crate) fn has_picker_credential(&self, global_config: Option<&Config>) -> bool {
+        if self.own_credential().is_some() || self.mtls_cert_dir.is_some() {
+            return true;
+        }
+        if let Some(provider) = &self.auth_provider {
+            return !provider.is_fail_closed() && provider.config.is_usable();
+        }
+        if self.env_key.is_some()
+            || super::builtin_providers::is_builtin_third_party_base_url(&self.info.base_url)
+        {
+            return false;
+        }
+        global_config.is_some_and(|config| {
+            let endpoints = &config.endpoints;
+            // Only count a shared credential on a first-party route or its configured replacement.
+            let url = self
+                .api_base_url
+                .as_deref()
+                .unwrap_or(&self.info.base_url)
+                .trim_end_matches('/');
+            url.is_empty()
+                || crate::util::is_xai_api_bearer_url(url)
+                || url == endpoints.xai_api_base_url.trim_end_matches('/')
+                || url == endpoints.resolve_inference_base_url().trim_end_matches('/')
+                // The externally managed catalog already restricts rows to the inference hosts
+                // advertised by this deployment's models endpoint.
+                || (endpoints.has_custom_endpoint() && config.grok_com_config.auth_provider_command.is_some())
+        })
+    }
     /// The provider governing this model's bearer: `None` when a static `api_key`/`env_key` resolves.
     /// The turn paths consult this, so a shadowed provider never runs.
     pub(crate) fn effective_auth_provider(&self) -> Option<&xai_grok_login::AuthProviderRef> {

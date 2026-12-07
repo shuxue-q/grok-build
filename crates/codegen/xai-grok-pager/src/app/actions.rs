@@ -127,6 +127,9 @@ pub enum Action {
     },
     /// Open the "New Worktree" popup dialog on the welcome screen.
     OpenNewWorktreeDialog,
+    OpenProviders,
+    SaveProviderKey,
+    CloseProviders,
     /// Open the interactive import-claude modal on the welcome screen.
     ImportClaudeSettings,
     /// User confirmed the import modal: apply selected items.
@@ -1658,6 +1661,10 @@ pub enum Effect {
         mode: crate::app::app_view::WorktreeMode,
         config_key: &'static str,
     },
+    PersistProviderKey {
+        id: String,
+        key: crate::views::provider_dialog::ProviderKey,
+    },
     /// Persist preferred model (and effort if Some) to config.toml.
     PersistPreferredModel {
         model_id: acp::ModelId,
@@ -2653,6 +2660,9 @@ pub enum TaskResult {
         subagent_id: String,
         attempt_id: Option<String>,
         outcome: SubagentKillOutcome,
+    },
+    ProviderKeyPersisted {
+        result: Result<(), &'static str>,
     },
     PreferredModelPersisted {
         result: Result<(), String>,
