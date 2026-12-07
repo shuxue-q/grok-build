@@ -24,7 +24,7 @@ irm https://raw.githubusercontent.com/shuxue-q/grok-build/main/install.ps1 | iex
 
 Export an API key, or set `api_key` in `~/.grok/config.toml`. The first non-empty env var in the list wins. Preset ids are the names you pass to `grok -m`, `/model`, and `[models] default`. The value after the arrow is the model id sent to the API.
 
-`glm`, `kimi`, and `qwen` are aliases of `glm-cn`, `kimi-cn`, and `qwen-cn`. Presets look up the canonical id, so `[model_providers.glm]` does not override the `glm-cn` preset. Set `[model_providers.glm-cn]` or the env var. Kimi coding presets send `User-Agent: KimiCLI/1.0`.
+`glm`, `kimi`, and `qwen` are aliases of `glm-cn`, `kimi-cn`, and `qwen-cn`. `step` is an alias of `stepfun`. Presets look up the canonical id, so `[model_providers.glm]` does not override the `glm-cn` preset. Set `[model_providers.glm-cn]` or the env var. Kimi coding presets send `User-Agent: KimiCLI/1.0`.
 
 | Provider | Alias | base_url | Env vars (first set wins) | Presets (id → API model) |
 | --- | --- | --- | --- | --- |
@@ -41,6 +41,7 @@ Export an API key, or set `api_key` in `~/.grok/config.toml`. The first non-empt
 | `qwen-coding-cn` | | `https://coding.dashscope.aliyuncs.com/v1` | `QWEN_CODING_CN_API_KEY`, `DASHSCOPE_CODING_API_KEY`, `DASHSCOPE_API_KEY`, `QWEN_API_KEY` | `qwen-coding-cn` → `qwen3-coder-plus`, `qwen3.5-plus-coding-cn` → `qwen3.5-plus` |
 | `qwen-intl` | | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `QWEN_INTL_API_KEY`, `DASHSCOPE_INTL_API_KEY`, `DASHSCOPE_API_KEY`, `QWEN_API_KEY` | `qwen-intl` → `qwen3-coder-plus`, `qwen-max-intl` → `qwen3-max` |
 | `qwen-coding-intl` | | `https://coding-intl.dashscope.aliyuncs.com/v1` | `QWEN_CODING_INTL_API_KEY`, `DASHSCOPE_CODING_INTL_API_KEY`, `DASHSCOPE_INTL_API_KEY`, `DASHSCOPE_API_KEY`, `QWEN_API_KEY` | `qwen-coding-intl` → `qwen3-coder-plus`, `qwen3.5-plus-coding-intl` → `qwen3.5-plus` |
+| `stepfun` | `step` | `https://co.air-outer.com/v1` | `STEPFUN_API_KEY`, `STEP_API_KEY` | `step-5` → `step-5` |
 
 ```sh
 export DEEPSEEK_API_KEY=sk-...

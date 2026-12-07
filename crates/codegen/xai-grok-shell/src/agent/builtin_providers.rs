@@ -1,4 +1,4 @@
-//! Built-in DeepSeek, GLM, Kimi, and Qwen providers and preset models.
+//! Built-in DeepSeek, GLM, Kimi, Qwen, and StepFun providers and preset models.
 //!
 //! These definitions stay out of `parse_model_providers` and out of
 //! `default_models.json`. An empty or non-table `[model_providers]` section
@@ -154,11 +154,23 @@ const PROVIDERS: &[BuiltinProvider] = &[
         ],
         user_agent: None,
     },
+    BuiltinProvider {
+        id: "stepfun",
+        base_url: "https://co.air-outer.com/v1",
+        env_keys: &["STEPFUN_API_KEY", "STEP_API_KEY"],
+        user_agent: None,
+    },
 ];
 
-/// Short names for the domestic API provider. Preset models look up the
-/// canonical id, so `[model_providers.glm]` does not rewrite `glm-cn` presets.
-const ALIASES: &[(&str, &str)] = &[("glm", "glm-cn"), ("kimi", "kimi-cn"), ("qwen", "qwen-cn")];
+/// Short names (`glm`, `kimi`, `qwen`, `step`) for the domestic API provider.
+/// Preset models look up the canonical id, so `[model_providers.glm]` does not
+/// rewrite `glm-cn` presets.
+const ALIASES: &[(&str, &str)] = &[
+    ("glm", "glm-cn"),
+    ("kimi", "kimi-cn"),
+    ("qwen", "qwen-cn"),
+    ("step", "stepfun"),
+];
 
 const THIRD_PARTY_HOSTS: &[&str] = &[
     "api.deepseek.com",
@@ -172,6 +184,7 @@ const THIRD_PARTY_HOSTS: &[&str] = &[
     "dashscope-intl.aliyuncs.com",
     "coding.dashscope.aliyuncs.com",
     "coding-intl.dashscope.aliyuncs.com",
+    "co.air-outer.com",
 ];
 
 struct PresetModel {
@@ -337,6 +350,13 @@ const PRESETS: &[PresetModel] = &[
         name: "Qwen3.5 Plus (Intl Coding Plan)",
         context_window: 256_000,
     },
+    PresetModel {
+        key: "step-5",
+        wire: "step-5",
+        provider: "stepfun",
+        name: "Step-5 (StepFun)",
+        context_window: 256_000,
+    },
 ];
 
 fn canonical_provider_id(id: &str) -> &str {
@@ -374,7 +394,7 @@ pub(crate) fn builtin_env_var_names() -> impl Iterator<Item = &'static str> {
         .flat_map(|provider| provider.env_keys.iter().copied())
 }
 
-/// `true` for a built-in id, including the `glm` / `kimi` / `qwen` aliases.
+/// `true` for a built-in id, including the `glm` / `kimi` / `qwen` / `step` aliases.
 pub(crate) fn is_builtin_provider(id: &str) -> bool {
     find_provider(id).is_some()
 }
@@ -635,6 +655,8 @@ mod tests {
                 "qwen-coding-intl",
                 "https://coding-intl.dashscope.aliyuncs.com/v1",
             ),
+            ("stepfun", "https://co.air-outer.com/v1"),
+            ("step", "https://co.air-outer.com/v1"),
         ];
         for (id, url) in expected {
             assert!(is_builtin_provider(id), "{id}");
@@ -659,6 +681,15 @@ mod tests {
         assert!(!is_builtin_third_party_base_url(
             "https://not-api.deepseek.com/v1"
         ));
+        assert!(is_builtin_third_party_base_url(
+            "https://co.air-outer.com/v1"
+        ));
+        assert!(!is_builtin_third_party_base_url(
+            "https://co.air-outer.com.evil.example/v1"
+        ));
+        assert!(!is_builtin_third_party_base_url(
+            "https://not-co.air-outer.com/v1"
+        ));
         assert!(!is_builtin_third_party_base_url("not a url"));
     }
 
@@ -672,7 +703,14 @@ mod tests {
                 "{id}"
             );
         }
-        for id in ["kimi-cn", "kimi-intl", "deepseek", "glm-cn", "qwen-cn"] {
+        for id in [
+            "kimi-cn",
+            "kimi-intl",
+            "deepseek",
+            "glm-cn",
+            "qwen-cn",
+            "stepfun",
+        ] {
             let provider = resolve_provider_config(id, None).expect(id);
             assert!(
                 provider.extra_headers.is_empty(),
@@ -828,6 +866,7 @@ mod tests {
                 "Qwen3.5 Plus (Intl Coding Plan)",
                 256_000,
             ),
+            ("step-5", "step-5", "stepfun", "Step-5 (StepFun)", 256_000),
         ];
         let presets = builtin_preset_models(&IndexMap::new());
         assert_eq!(presets.len(), expected.len());
@@ -959,6 +998,7 @@ mod tests {
             "qwen-coding-cn",
             "qwen-intl",
             "qwen-coding-intl",
+            "step-5",
         ] {
             assert!(catalog.contains_key(key), "missing {key}");
         }
@@ -983,6 +1023,7 @@ mod tests {
         assert!(!isolated.contains_key("glm-coding-cn"));
         assert!(!isolated.contains_key("kimi-coding-cn"));
         assert!(!isolated.contains_key("qwen-coding-cn"));
+        assert!(!isolated.contains_key("step-5"));
         assert!(!isolated.contains_key("grok-4.6"));
     }
 
@@ -998,6 +1039,7 @@ mod tests {
             "glm-coding-cn",
             "kimi-coding-cn",
             "qwen-coding-cn",
+            "step-5",
         ] {
             let model = models.get(id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(!model.has_own_credentials(), "{id}");
@@ -1019,5 +1061,52 @@ mod tests {
             resolve_credentials(grok, None).api_key.as_deref(),
             Some("xai-secret")
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stepfun_preset_supports_env_key_precedence_overrides_and_step_alias() {
+        let _env = unset_credential_env();
+        let _step = EnvGuard::set("STEP_API_KEY", "step-fallback");
+        let models = resolve_model_list(&Config::default(), None);
+        let step = models.get("step-5").expect("step-5 preset");
+        let fallback = resolve_credentials(step, None);
+        assert_eq!(fallback.api_key.as_deref(), Some("step-fallback"));
+        assert_eq!(fallback.base_url, "https://co.air-outer.com/v1");
+
+        let _primary = EnvGuard::set("STEPFUN_API_KEY", "stepfun-primary");
+        let primary = resolve_credentials(step, None);
+        assert_eq!(primary.api_key.as_deref(), Some("stepfun-primary"));
+        assert_eq!(primary.base_url, "https://co.air-outer.com/v1");
+
+        let raw: toml::Value = toml::from_str(
+            r#"
+            [model_providers.stepfun]
+            api_key = "sk-step-override"
+
+            [model.my-step]
+            model_provider = "step"
+            "#,
+        )
+        .expect("toml");
+        let cfg = Config::new_from_toml_cfg(&raw).expect("config");
+        assert!(
+            cfg.config_warnings
+                .iter()
+                .all(|warning| !warning.reason.contains("not defined")),
+            "built-in provider ids are defined: {:?}",
+            cfg.config_warnings
+        );
+        let resolved = resolve_model_list(&cfg, None);
+        let preset = resolved.get("step-5").expect("step-5");
+        assert_eq!(preset.info.base_url, "https://co.air-outer.com/v1");
+        assert_eq!(preset.info.api_backend, ApiBackend::ChatCompletions);
+        let overridden = resolve_credentials(preset, None);
+        assert_eq!(overridden.api_key.as_deref(), Some("sk-step-override"));
+        assert_eq!(overridden.base_url, "https://co.air-outer.com/v1");
+
+        let custom = resolved.get("my-step").expect("step alias");
+        assert_eq!(custom.info.base_url, "https://co.air-outer.com/v1");
+        assert_eq!(custom.info.api_backend, ApiBackend::ChatCompletions);
     }
 }
