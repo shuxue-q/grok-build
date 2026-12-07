@@ -14,18 +14,37 @@ struct SessionConfigInputs {
     effort_options: Vec<ReasoningEffortOption>,
     current_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
 }
-/// `preferred` model, else catalog `current`, else first with own credentials.
+/// Only xAI model credentials can serve the process-wide xAI tools and voice clients.
 fn byok_from_models(
     models: &indexmap::IndexMap<String, ModelEntry>,
     preferred: Option<&str>,
     current: &str,
 ) -> Option<String> {
     preferred
-        .and_then(|id| models.get(id))
-        .and_then(|m| m.own_credential())
-        .or_else(|| models.get(current).and_then(|m| m.own_credential()))
-        .or_else(|| models.values().find_map(|m| m.own_credential()))
+        .into_iter()
+        .chain(std::iter::once(current))
+        .filter_map(|id| models.get(id))
+        .chain(models.values())
+        .filter(|model| crate::util::is_xai_api_bearer_url(&model.info.base_url))
+        .find_map(ModelEntry::own_credential)
 }
+#[cfg(test)]
+#[test]
+fn provider_keys_stay_out_of_shared_xai_tools() {
+    let raw = toml::from_str("[model_providers.stepfun]\napi_key = 'test-only'\n").unwrap();
+    let config = AgentConfig::new_from_toml_cfg(&raw).unwrap();
+    let catalog = crate::agent::config::resolve_model_list(&config, None);
+    let mut models = indexmap::IndexMap::from([("step-5".into(), catalog["step-5"].clone())]);
+    assert_eq!(byok_from_models(&models, Some("step-5"), "step-5"), None);
+    let mut official = catalog["grok-4.6"].clone();
+    official.api_key = Some("first-party".into());
+    models.insert("grok-4.6".into(), official);
+    assert_eq!(
+        byok_from_models(&models, Some("step-5"), "step-5").as_deref(),
+        Some("first-party")
+    );
+}
+
 struct MissingSessionCtx {
     has_session_key: bool,
     has_own_credentials: bool,

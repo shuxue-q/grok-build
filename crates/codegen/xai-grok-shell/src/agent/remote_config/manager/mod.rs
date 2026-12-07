@@ -417,8 +417,24 @@ impl ModelsManager {
 
     /// The picker projection of the catalog (`ModelInfo::is_picker_eligible`) in ACP wire form.
     pub fn available(&self) -> IndexMap<acp::ModelId, acp::ModelInfo> {
-        let is_session_auth = self.is_session_auth();
-        available_models(&self.inner.catalog.read().models, is_session_auth)
+        let auth = self.inner.auth_manager.current_or_expired();
+        let session = auth.as_ref().is_some_and(|auth| auth.is_session_auth());
+        let cfg = self.inner.cfg.read();
+        let global = auth
+            .as_ref()
+            .is_some_and(|auth| !auth.key.trim().is_empty())
+            || cfg
+                .grok_com_config
+                .auth_provider_command
+                .as_deref()
+                .is_some_and(|cmd| !cmd.trim().is_empty())
+            || crate::agent::auth_method::read_xai_api_key_env()
+                .is_ok_and(|key| !key.trim().is_empty());
+        available_models(
+            &self.inner.catalog.read().models,
+            session,
+            global.then_some(&cfg.endpoints),
+        )
     }
 
     pub(crate) fn task_model_error(&self, requested: &str) -> Option<String> {

@@ -22,7 +22,7 @@ irm https://raw.githubusercontent.com/shuxue-q/grok-build/main/install.ps1 | iex
 
 ## Built-in providers
 
-Export an API key, or set `api_key` in `~/.grok/config.toml`. The first non-empty env var in the list wins. Preset ids are the names you pass to `grok -m`, `/model`, and `[models] default`. The value after the arrow is the model id sent to the API.
+Use `/provider` to choose a provider and enter its API key. On the login screen, press `p` to open the same editor. The key is masked during entry and saved in the user configuration. Open `/model` to select a model with configured credentials. You can also export an API key or set `api_key` in `~/.grok/config.toml`. The first non-empty env var in the list wins. Preset ids are the names you pass to `grok -m`, `/model`, and `[models] default`. The value after the arrow is the model id sent to the API.
 
 `glm`, `kimi`, and `qwen` are aliases of `glm-cn`, `kimi-cn`, and `qwen-cn`. `step` is an alias of `stepfun`. Presets look up the canonical id, so `[model_providers.glm]` does not override the `glm-cn` preset. Set `[model_providers.glm-cn]` or the env var. Kimi coding presets send `User-Agent: KimiCLI/1.0`.
 

@@ -278,6 +278,7 @@ pub(crate) fn test_app() -> AppView {
         relaunch: None,
         has_claude_import: false,
         import_claude_modal: None,
+        provider_dialog: None,
         welcome_doc_viewer: None,
         screen_mode: ScreenMode::Inline,
         pending_screen_mode_switch: None,

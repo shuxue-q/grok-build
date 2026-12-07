@@ -903,6 +903,35 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             }
             vec![]
         }
+        TaskResult::ProviderKeyPersisted { result } => {
+            if let Err(msg) = result {
+                if let Some(dialog) = &mut app.provider_dialog {
+                    dialog.save_failed(msg);
+                }
+                return vec![];
+            }
+            app.provider_dialog = None;
+            app.show_toast("Provider key saved. Use /model to choose a model.");
+            if matches!(app.auth_state, AuthState::Pending { .. }) {
+                let request_seq = app.next_auth_request_seq;
+                app.next_auth_request_seq += 1;
+                app.auth_state = AuthState::Authenticating {
+                    request_seq,
+                    handle: None,
+                    auth_url: None,
+                    mode: crate::app::app_view::AuthMode::Pending,
+                };
+                return vec![Effect::Authenticate {
+                    request_seq,
+                    method_id: acp::AuthMethodId::new(
+                        xai_grok_shell::agent::auth_method::XAI_API_KEY_METHOD_ID,
+                    ),
+                    use_oauth: false,
+                    force_interactive: false,
+                }];
+            }
+            vec![]
+        }
         TaskResult::PreferredModelPersisted { result } => {
             if let Err(err) = result
                 && let Some(agent) = get_active_agent_mut(app)

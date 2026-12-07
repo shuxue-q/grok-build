@@ -278,6 +278,23 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             app.new_worktree_dialog = Some(crate::app::app_view::NewWorktreeDialogState::new());
             vec![]
         }
+        Action::OpenProviders => {
+            match crate::views::provider_dialog::ProviderDialog::open() {
+                Ok(dialog) => app.provider_dialog = Some(dialog),
+                Err(msg) => app.show_toast(msg),
+            }
+            vec![]
+        }
+        Action::CloseProviders => {
+            app.provider_dialog = None;
+            vec![]
+        }
+        Action::SaveProviderKey => app
+            .provider_dialog
+            .as_mut()
+            .and_then(|dialog| dialog.take_submission())
+            .map(|(id, key)| vec![Effect::PersistProviderKey { id, key }])
+            .unwrap_or_default(),
         Action::ImportClaudeSettings => dispatch_import_claude(app),
         Action::ImportClaudeConfirm => dispatch_import_claude_confirm(app),
         Action::ImportClaudeCancel => dispatch_import_claude_cancel(app),

@@ -1178,7 +1178,9 @@ fn apply_config_preserves_current_when_preferred_unchanged() {
     );
 }
 #[test]
+#[serial]
 fn apply_config_falls_back_when_preferred_not_in_catalog() {
+    let _key = EnvGuard::set("XAI_API_KEY", "picker-test-key");
     let mgr = test_manager();
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
@@ -1688,7 +1690,9 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
     assert!(!mgr.models().contains_key("grok-legacy"));
 }
 #[test]
+#[serial]
 fn clear_resets_has_fetched_real_catalog() {
+    let _key = EnvGuard::set("XAI_API_KEY", "picker-test-key");
     let mgr = test_manager();
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
@@ -2664,6 +2668,9 @@ async fn picker_lists_exactly_the_mocked_models_endpoint_under_external_auth() {
             "proxy-a".to_owned(),
             "proxy-b".to_owned()
         ]),
-        picker(&standard)
+        {
+            let _key = EnvGuard::set("XAI_API_KEY", "picker-test-key");
+            picker(&standard)
+        }
     );
 }
