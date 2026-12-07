@@ -15,12 +15,17 @@ on:
         required: false
         default: false
         type: boolean
+      only_platform:
+        description: 'Optional single platform to test-build without publishing (e.g. windows-x86_64)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref_name }}-${{ inputs.version || 'tag' }}
+  group: release-${{ github.ref_name }}-${{ inputs.version || 'tag' }}-${{ inputs.only_platform || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -30,6 +35,8 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - name: Resolve version
         id: meta
@@ -38,6 +45,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_ONLY_PLATFORM: ${{ inputs.only_platform }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
@@ -67,6 +75,67 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          platforms = [
+              {
+                  "platform": "macos-aarch64",
+                  "runs_on": "macos-15",
+                  "target": "aarch64-apple-darwin",
+                  "os": "unix",
+                  "protoc_zip": "protoc-29.3-osx-aarch_64.zip",
+              },
+              {
+                  "platform": "macos-x86_64",
+                  "runs_on": "macos-15-intel",
+                  "target": "x86_64-apple-darwin",
+                  "os": "unix",
+                  "protoc_zip": "protoc-29.3-osx-x86_64.zip",
+              },
+              {
+                  "platform": "linux-x86_64",
+                  "runs_on": "ubuntu-24.04",
+                  "target": "x86_64-unknown-linux-gnu",
+                  "os": "unix",
+                  "protoc_zip": "protoc-29.3-linux-x86_64.zip",
+              },
+              {
+                  "platform": "linux-aarch64",
+                  "runs_on": "ubuntu-24.04-arm",
+                  "target": "aarch64-unknown-linux-gnu",
+                  "os": "unix",
+                  "protoc_zip": "protoc-29.3-linux-aarch_64.zip",
+              },
+              {
+                  "platform": "windows-x86_64",
+                  "runs_on": "windows-2022",
+                  "target": "x86_64-pc-windows-msvc",
+                  "os": "windows",
+                  "protoc_zip": "protoc-29.3-win64.zip",
+              },
+          ]
+          only = os.environ.get("INPUT_ONLY_PLATFORM", "").strip()
+          if only:
+              selected = [item for item in platforms if item["platform"] == only]
+              if not selected:
+                  known = ", ".join(item["platform"] for item in platforms)
+                  print(
+                      f"unknown only_platform: {only} (expected one of: {known})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              matrix = selected
+              should_publish = "false"
+          else:
+              matrix = platforms
+              should_publish = "true"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write("matrix=" + json.dumps(matrix) + "\n")
+              handle.write(f"should_publish={should_publish}\n")
+          PY
 
   build:
     needs: prepare
@@ -74,32 +143,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-aarch64
-            runs_on: macos-15
-            target: aarch64-apple-darwin
-            os: unix
-            protoc_zip: protoc-29.3-osx-aarch_64.zip
-          - platform: macos-x86_64
-            runs_on: macos-15-intel
-            target: x86_64-apple-darwin
-            os: unix
-            protoc_zip: protoc-29.3-osx-x86_64.zip
-          - platform: linux-x86_64
-            runs_on: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            os: unix
-            protoc_zip: protoc-29.3-linux-x86_64.zip
-          - platform: linux-aarch64
-            runs_on: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            os: unix
-            protoc_zip: protoc-29.3-linux-aarch_64.zip
-          - platform: windows-x86_64
-            runs_on: windows-2022
-            target: x86_64-pc-windows-msvc
-            os: windows
-            protoc_zip: protoc-29.3-win64.zip
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -169,6 +213,7 @@ jobs:
         shell: bash
         env:
           GROK_VERSION: ${{ needs.prepare.outputs.version }}
+          CARGO_INCREMENTAL: "0"
         run: |
           set -euo pipefail
           if [[ "${{ matrix.platform }}" == "linux-aarch64" ]]; then
@@ -177,8 +222,22 @@ jobs:
           fi
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
             export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:-PROTOC}"
+            if [[ -z "${PROTOC:-}" || ! -f "${PROTOC}" ]]; then
+              PROTOC="$(cygpath -w "${RUNNER_TEMP}/protoc/bin/protoc.exe")"
+              export PROTOC
+            fi
+            "$PROTOC" --version
+            df -h
           fi
-          cargo build -p xai-grok-pager-bin --release --locked --target ${{ matrix.target }}
+          cargo build -p xai-grok-pager-bin --release --locked --target ${{ matrix.target }} 2>&1 | tee "${RUNNER_TEMP}/cargo-build-${{ matrix.platform }}.log"
+
+      - name: Upload cargo build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-build-log-${{ matrix.platform }}
+          path: ${{ runner.temp }}/cargo-build-${{ matrix.platform }}.log
+          if-no-files-found: ignore
 
       - name: Package artifacts
         shell: bash
@@ -217,6 +276,7 @@ jobs:
 
   publish:
     needs: [prepare, build]
+    if: success() && needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
