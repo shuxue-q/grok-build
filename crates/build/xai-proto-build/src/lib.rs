@@ -151,11 +151,22 @@ impl XaiProtoBuilder {
         }
 
         // Can only process one input file when using --dependency_out=FILE.
-        for proto in protos {
+        // Write depfile and descriptor outputs to a temp dir: /dev/stdout and
+        // /dev/null are Unix-only and fail on Windows (`protoc.exe`).
+        let tmp = tempfile::TempDir::new()?;
+        for (idx, proto) in protos.into_iter().enumerate() {
             let mut command = Command::new(protoc.unwrap_or(Path::new("protoc")));
+            let dep_path = tmp.path().join(format!("deps-{idx}.d"));
+            let desc_path = tmp.path().join(format!("desc-{idx}.pbbin"));
+            let dep_str = dep_path
+                .to_str()
+                .context("temp dependency_out path not UTF-8")?;
+            let desc_str = desc_path
+                .to_str()
+                .context("temp descriptor_set_out path not UTF-8")?;
             command
-                .arg("--dependency_out=/dev/stdout")
-                .arg("--descriptor_set_out=/dev/null");
+                .arg(format!("--dependency_out={dep_str}"))
+                .arg(format!("--descriptor_set_out={desc_str}"));
 
             // Add protoc's well-known types include directory first (if found).
             // This is needed for Bazel sandboxed builds where protoc and its
@@ -181,30 +192,19 @@ impl XaiProtoBuilder {
                 return Err(anyhow::anyhow!("protoc command failed"));
             }
 
-            let output =
-                String::from_utf8(output.stdout).context("protoc command output not UTF-8")?;
-
-            let mut lines = output.lines();
-            let first_line = lines.next().context("protoc command output is empty")?;
-            let prefix = "/dev/null:";
-            let rem = first_line.strip_prefix(prefix).with_context(|| {
-                format!("protoc command output must start with /dev/null: {output:?}")
+            let dep_contents = fs::read_to_string(&dep_path).with_context(|| {
+                format!(
+                    "failed to read protoc dependency output {}",
+                    dep_path.display()
+                )
             })?;
-            for line in iter::once(rem).chain(lines) {
-                let line = line.trim();
-                let line = line.strip_suffix("\\").unwrap_or(line);
-                // Depending on absolute paths like
-                // /Users/user/homebrew/Cellar/protobuf/29.1/include/google/protobuf/timestamp.proto
-                // is valid, but we want to have output more deterministic.
-                if line.contains("/include/google/protobuf/") {
-                    continue;
+
+            for dep in parse_protoc_depfile(&dep_contents, desc_str)? {
+                if !fs::exists(&dep)? {
+                    return Err(anyhow::anyhow!("dependency file not found: {dep}"));
                 }
 
-                if !fs::exists(line)? {
-                    return Err(anyhow::anyhow!("dependency file not found: {line}"));
-                }
-
-                println!("cargo:rerun-if-changed={line}");
+                println!("cargo:rerun-if-changed={dep}");
             }
         }
 
@@ -359,5 +359,116 @@ pub fn configure() -> XaiProtoBuilder {
         file_descriptor_set_path: None,
         honor_debug_redact: false,
         btree_map_paths: Vec::new(),
+    }
+}
+
+/// Parse a `protoc --dependency_out` makefile-style depfile into input paths.
+///
+/// `desc_out` is the `--descriptor_set_out` path used as the make target.
+/// Prefix matching tries the raw path, forward-slash form, and space-escaped
+/// form so Windows drive-letter paths (`D:\...`) are not split on `:`.
+fn parse_protoc_depfile(dep_contents: &str, desc_out: &str) -> anyhow::Result<Vec<String>> {
+    let mut lines = dep_contents.lines();
+    let first_line = lines.next().context("protoc dependency output is empty")?;
+
+    let rem = first_line
+        .strip_prefix(&format!("{desc_out}:"))
+        .or_else(|| first_line.strip_prefix(&format!("{}:", desc_out.replace('\\', "/"))))
+        .or_else(|| first_line.strip_prefix(&format!("{}:", desc_out.replace(' ', "\\ "))))
+        .with_context(|| {
+            format!("protoc dependency output must start with {desc_out}: {dep_contents:?}")
+        })?;
+
+    let mut deps = Vec::new();
+    for entry in iter::once(rem).chain(lines) {
+        let entry = entry.trim();
+        let entry = entry.strip_suffix('\\').unwrap_or(entry);
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        // Depending on absolute paths like
+        // /Users/user/homebrew/Cellar/protobuf/29.1/include/google/protobuf/timestamp.proto
+        // is valid, but we want to have output more deterministic.
+        if entry
+            .replace('\\', "/")
+            .contains("/include/google/protobuf/")
+        {
+            continue;
+        }
+        deps.push(entry.to_string());
+    }
+    Ok(deps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unix_single_file_depfile() {
+        let desc_out = "/tmp/desc-0.pbbin";
+        let dep_contents =
+            "/tmp/desc-0.pbbin: crates/codegen/xai-grok-tools-api/proto/grok-tools.proto\n";
+        let deps = parse_protoc_depfile(dep_contents, desc_out).unwrap();
+        assert_eq!(
+            deps,
+            vec!["crates/codegen/xai-grok-tools-api/proto/grok-tools.proto"]
+        );
+    }
+
+    #[test]
+    fn parse_unix_multiline_depfile_filters_well_known_types() {
+        let desc_out = "/tmp/desc-0.pbbin";
+        let dep_contents = "\
+/tmp/desc-0.pbbin: /opt/homebrew/Cellar/protobuf/29.1/include/google/protobuf/timestamp.proto \\
+ crates/codegen/xai-grok-tools-api/proto/grok-tools.proto
+";
+        let deps = parse_protoc_depfile(dep_contents, desc_out).unwrap();
+        assert_eq!(
+            deps,
+            vec!["crates/codegen/xai-grok-tools-api/proto/grok-tools.proto"]
+        );
+    }
+
+    #[test]
+    fn parse_windows_drive_letter_backslash_and_crlf() {
+        let desc_out = r"D:\a\_temp\xai-proto-build\desc-0.pbbin";
+        let dep_contents = concat!(
+            r"D:\a\_temp\xai-proto-build\desc-0.pbbin: D:\a\_temp\protoc\include\google\protobuf\timestamp.proto\",
+            "\r\n",
+            r" crates\codegen\xai-grok-tools-api\proto\grok-tools.proto",
+        );
+        let deps = parse_protoc_depfile(dep_contents, desc_out).unwrap();
+        assert_eq!(
+            deps,
+            vec![r"crates\codegen\xai-grok-tools-api\proto\grok-tools.proto"]
+        );
+    }
+
+    #[test]
+    fn parse_windows_mixed_slash_well_known_types() {
+        let desc_out = r"D:\a\_temp\xai-proto-build\desc-0.pbbin";
+        let dep_contents = concat!(
+            r"D:\a\_temp\xai-proto-build\desc-0.pbbin: D:\a\_temp\protoc\include/google/protobuf/timestamp.proto\",
+            "\r\n",
+            r" crates\codegen\xai-grok-tools-api\proto\grok-tools.proto",
+        );
+        let deps = parse_protoc_depfile(dep_contents, desc_out).unwrap();
+        assert_eq!(
+            deps,
+            vec![r"crates\codegen\xai-grok-tools-api\proto\grok-tools.proto"]
+        );
+    }
+
+    #[test]
+    fn parse_escaped_space_desc_out() {
+        let desc_out = "/tmp/my dir/desc-0.pbbin";
+        let dep_contents = "/tmp/my\\ dir/desc-0.pbbin: crates/codegen/xai-grok-tools-api/proto/grok-tools.proto\n";
+        let deps = parse_protoc_depfile(dep_contents, desc_out).unwrap();
+        assert_eq!(
+            deps,
+            vec!["crates/codegen/xai-grok-tools-api/proto/grok-tools.proto"]
+        );
     }
 }
